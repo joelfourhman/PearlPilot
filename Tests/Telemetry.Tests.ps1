@@ -65,6 +65,7 @@ function Get-PPGpuTemperature {
     }
     [pscustomobject]@{ Available=$true; TemperatureC=60; GpuList=$GpuList; UpdatedUtc=[DateTime]::UtcNow.ToString('o') }
 }
+
 '@ | Set-Content $poller.ModulePath -Encoding UTF8
         $watch=[Diagnostics.Stopwatch]::StartNew()
         Update-PPGpuPoller $poller '0'
@@ -88,5 +89,46 @@ function Get-PPGpuTemperature {
         if ($absolute.StartsWith([IO.Path]::GetFullPath((Join-Path $testRoot '.test-output'))+[IO.Path]::DirectorySeparatorChar)) {
             Remove-Item -LiteralPath $absolute -Recurse -Force
         }
+    }
+}
+
+
+Test-Case 'Update discovery is nonblocking and reveals only a fresh newer release' {
+    $now=[DateTime]::UtcNow
+    $snapshot=[pscustomobject]@{ UpdatedUtc=$now.ToString('o'); Installed=[pscustomobject]@{ Version='0.52.3' }; Available=$null }
+    Assert-False (Test-PPUpdateAvailable $snapshot $now)
+    $snapshot.Available=[pscustomobject]@{ Version='0.52.4' }
+    Assert-True (Test-PPUpdateAvailable $snapshot $now)
+    Assert-False (Test-PPUpdateAvailable $snapshot $now.AddSeconds(16))
+    foreach ($version in @('0.52.3','0.52.2','invalid')) {
+        $snapshot.Available.Version=$version
+        Assert-False (Test-PPUpdateAvailable $snapshot $now)
+    }
+    $output=Join-Path $testRoot ('.test-output\release-poller-'+[guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $output -Force)
+    $poller=New-PPReleasePoller $output
+    try {
+        $poller.ModulePath=Join-Path $output 'TestRelease.psm1'
+        @'
+function Get-PPWildRigRelease {
+    param($CacheRoot,$TimeoutSeconds)
+    Start-Sleep -Milliseconds 500
+    [pscustomobject]@{ Version='0.52.4' }
+}
+'@ | Set-Content $poller.ModulePath -Encoding UTF8
+        Update-PPReleasePoller $poller $now
+        $pending=$poller.Pending
+        Assert-False $pending.IsCompleted 'Starting a metadata check should not wait for the result.'
+        Update-PPReleasePoller $poller $now
+        Assert-True ([object]::ReferenceEquals($pending,$poller.Pending))
+        $deadline=[DateTime]::UtcNow.AddSeconds(8)
+        do { Update-PPReleasePoller $poller; Start-Sleep -Milliseconds 25 } while (-not $poller.Available -and [DateTime]::UtcNow -lt $deadline)
+        Assert-True ($poller.Available.Version -eq '0.52.4' -and $poller.NextCheckUtc -gt $now.AddHours(5))
+        Update-PPReleasePoller $poller
+        Assert-True ($null -eq $poller.Pending) 'Metadata checks must not run continuously.'
+    } finally {
+        Stop-PPReleasePoller $poller
+        $absolute=[IO.Path]::GetFullPath($output)
+        if ($absolute.StartsWith([IO.Path]::GetFullPath((Join-Path $testRoot '.test-output'))+[IO.Path]::DirectorySeparatorChar)) { Remove-Item -LiteralPath $absolute -Recurse -Force }
     }
 }

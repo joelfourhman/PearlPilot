@@ -15,6 +15,24 @@ function Initialize-PPDataRoot {
     $root
 }
 
+function Initialize-PPTaskbarIdentity {
+    # Set before creating windows so Explorer groups the pearl-icon forms under
+    # PearlPilot instead of the PowerShell host's taskbar identity.
+    if (-not ('PearlPilot.TaskbarIdentity' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System.Runtime.InteropServices;
+namespace PearlPilot {
+    public static class TaskbarIdentity {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+    }
+}
+'@
+    }
+    [Runtime.InteropServices.Marshal]::ThrowExceptionForHR(
+        [PearlPilot.TaskbarIdentity]::SetCurrentProcessExplicitAppUserModelID('PearlPilot.Desktop'))
+}
+
 function Get-PPWindowsPowerShellPath {
     $command = Get-Command powershell.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
     if (-not $command.Source -or -not (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
@@ -420,12 +438,14 @@ function Get-PPPowerEfficiency {
 }
 
 function New-PPTemperatureHistory {
-    [pscustomobject]@{ Samples=(New-Object Collections.ArrayList); Events=(New-Object Collections.ArrayList); GpuList=''; LastSampleUtc=''; Cutoffs=0; Restarts=0 }
+    [pscustomobject]@{ Samples=(New-Object Collections.ArrayList); Events=(New-Object Collections.ArrayList); GpuList=''; LastSampleUtc=''; Cutoffs=0; Restarts=0; Revision=0 }
 }
 
 function Update-PPTemperatureHistory {
     param($History, $Gpu, [string]$GpuList, [int]$Cutoffs, [int]$Restarts, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    $changed=$false
     if ($History.GpuList -ne $GpuList) {
+        $changed=$true
         $History.Samples.Clear(); $History.Events.Clear(); $History.LastSampleUtc=''; $History.GpuList=$GpuList
         $History.Cutoffs=$Cutoffs; $History.Restarts=$Restarts
     }
@@ -434,18 +454,50 @@ function Update-PPTemperatureHistory {
         $temperature = if (Get-PPOption $Gpu 'Available' $false) { Get-PPOption $Gpu 'TemperatureC' } else { $null }
         [void]$History.Samples.Add([pscustomobject]@{ At=[DateTime]::Parse($stamp).ToUniversalTime(); TemperatureC=$temperature })
         $History.LastSampleUtc=$stamp
+        $changed=$true
     }
     foreach ($kind in @('Stop','Restart')) {
         $count = if ($kind -eq 'Stop') { $Cutoffs } else { $Restarts }
         $previous = if ($kind -eq 'Stop') { $History.Cutoffs } else { $History.Restarts }
         if ($count -gt $previous) {
             [void]$History.Events.Add([pscustomobject]@{ At=$NowUtc; Kind=$kind; Count=$count })
+            $changed=$true
         }
     }
     $History.Cutoffs=$Cutoffs; $History.Restarts=$Restarts
     $since = $NowUtc.AddMinutes(-15)
-    while ($History.Samples.Count -and ($History.Samples[0].At -lt $since -or $History.Samples.Count -gt 180)) { $History.Samples.RemoveAt(0) }
-    while ($History.Events.Count -and ($History.Events[0].At -lt $since -or $History.Events.Count -gt 300)) { $History.Events.RemoveAt(0) }
+    while ($History.Samples.Count -and ($History.Samples[0].At -lt $since -or $History.Samples.Count -gt 180)) { $History.Samples.RemoveAt(0); $changed=$true }
+    while ($History.Events.Count -and ($History.Events[0].At -lt $since -or $History.Events.Count -gt 300)) { $History.Events.RemoveAt(0); $changed=$true }
+    if ($changed) { $History.Revision++ }
+}
+
+function New-PPMiningHistory {
+    [pscustomobject]@{ Samples=(New-Object Collections.ArrayList); Revision=0; LastStamp=''; LastAccepted=$null; AccountKey='' }
+}
+
+function Update-PPMiningHistory {
+    param($History, $Snapshot, [string]$AccountKey, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    if ($History.AccountKey -ne $AccountKey) {
+        $History.Samples.Clear(); $History.LastStamp=''; $History.LastAccepted=$null; $History.AccountKey=$AccountKey; $History.Revision++
+    }
+    $stamp=Get-PPOption $Snapshot 'UpdatedUtc'
+    $key=[string]$stamp
+    if ($key -eq $History.LastStamp) { return }
+    $History.LastStamp=$key
+    $accepted=$null
+    if ((Get-PPTelemetryFreshness $Snapshot $NowUtc).Fresh -and (Get-PPOption $Snapshot 'State') -eq 'MINING') {
+        $accepted=Get-PPOption (Get-PPOption $Snapshot 'Telemetry') 'Accepted'
+        if ($null -ne $accepted -and $accepted -lt 0) { $accepted=$null }
+    }
+    $reset=$null -ne $accepted -and $null -ne $History.LastAccepted -and $accepted -lt $History.LastAccepted
+    if ($History.Samples.Count -and -not $reset) {
+        $last=$History.Samples[$History.Samples.Count-1]
+        if ($last.Accepted -eq $accepted -and ($NowUtc-$last.At).TotalSeconds -lt 10) { return }
+    }
+    [void]$History.Samples.Add([pscustomobject]@{ At=$NowUtc; Accepted=$accepted; Reset=$reset })
+    if ($null -ne $accepted) { $History.LastAccepted=$accepted }
+    while ($History.Samples.Count -and ($History.Samples[0].At -lt $NowUtc.AddMinutes(-15) -or $History.Samples.Count -gt 500)) { $History.Samples.RemoveAt(0) }
+    $History.Revision++
 }
 
 function Get-PPIdleSeconds {

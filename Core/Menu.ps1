@@ -1,10 +1,10 @@
 ﻿$script:menuColors = @{}
 $palette = @{
-    Canvas='#0D131D'; Surface='#192431'; Rail='#111B28'; RailActive='#243949'
-    RailText='#EDF5FC'; RailMuted='#A6B8CB'; Text='#EAF2FA'; Muted='#A9BCCD'
-    Border='#465A6D'; Input='#101925'; Accent='#6ADFC5'; AccentSoft='#203F3D'
+    Canvas='#101114'; Surface='#1C1D22'; Rail='#141519'; RailActive='#303238'
+    RailText='#EDF5FC'; RailMuted='#A6B8CB'; Text='#F4F4F6'; Muted='#A1A3AD'
+    Border='#363840'; Input='#15161A'; Accent='#6ADFC5'; AccentSoft='#203F3D'
     AccentInk='#102824'; AccentHover='#95EAD7'; AccentPressed='#55C6AE'
-    Hover='#293C50'; Warning='#FFD29D'; WarningSoft='#472F24'; Console='#0B121B'
+    Hover='#292B32'; Warning='#FFD29D'; WarningSoft='#472F24'; Console='#121317'
 }
 foreach ($color in $palette.GetEnumerator()) {
     $script:menuColors[$color.Key] = [Drawing.ColorTranslator]::FromHtml($color.Value)
@@ -42,8 +42,9 @@ namespace PearlPilot {
 }
 
 function New-PPMenuLabel {
-    param([string]$Text, [float]$Size=10, [string]$Tone='Text', [switch]$Bold)
-    $label = New-Object Windows.Forms.Label
+    param([string]$Text, [float]$Size=10, [string]$Tone='Text', [switch]$Bold, [switch]$Tight)
+    if ($Tight) { Initialize-PPHeadingLabel }
+    $label = if ($Tight) { New-Object PearlPilot.HeadingLabel } else { New-Object Windows.Forms.Label }
     $label.Text = $Text
     $label.UseMnemonic = $false
     $label.ForeColor = $script:menuColors[$Tone]
@@ -68,6 +69,7 @@ function New-PPMenuButton {
     $button.FlatAppearance.MouseOverBackColor = if ($Primary) { $colors.AccentHover } else { $colors.Hover }
     $button.FlatAppearance.MouseDownBackColor = if ($Primary) { $colors.AccentPressed } else { $colors.RailActive }
     $button.Height = 35
+    Set-PPRoundedControl $button 9
     $button
 }
 
@@ -249,7 +251,7 @@ function New-PPMenuHeading {
     $heading.AutoSizeMode = 'GrowAndShrink'
     $heading.Margin = New-Object Windows.Forms.Padding(0,0,0,12)
     $heading.Controls.Add((New-PPMenuLabel $Kicker 8 'Accent' -Bold),0,0)
-    $heading.Controls.Add((New-PPMenuLabel $Title 23 'Text' -Bold),0,1)
+    $heading.Controls.Add((New-PPMenuLabel $Title 23 'Text' -Bold -Tight),0,1)
     $heading.Controls.Add((New-PPMenuLabel $Description 10 'Muted'),0,2)
     foreach ($row in $heading.RowStyles) { $row.SizeType = 'AutoSize' }
     foreach ($label in $heading.Controls) {
@@ -257,6 +259,7 @@ function New-PPMenuHeading {
         $label.Dock = 'Top'
         $label.Margin = New-Object Windows.Forms.Padding(0,0,0,3)
     }
+    if (-not $Kicker) { $heading.GetControlFromPosition(0,0).Visible=$false; $heading.RowStyles[0].SizeType='Absolute'; $heading.RowStyles[0].Height=0 }
     $heading
 }
 
@@ -265,6 +268,7 @@ function New-PPMenuMetric {
     $card = New-PPMenuGrid 1 @(20,37,24)
     $card.Padding = New-Object Windows.Forms.Padding(14,11,14,8)
     $card.BackColor = $script:menuColors.Surface
+    Set-PPRoundedControl $card 14
     $card.Margin = New-Object Windows.Forms.Padding(0,0,10,10)
     $caption = New-PPMenuLabel $Title 9 'Muted' -Bold
     $value = New-PPMenuLabel '—' 21 'Text' -Bold
@@ -319,122 +323,114 @@ function New-PPMenuDetails {
 
 function Add-PPStatisticsPage {
     param($Page)
-    $grid = New-PPMenuGrid 1 @(85,62,114,0)
+    $grid = New-PPMenuGrid 1 @(40,0)
+    $grid.BackColor=$script:menuColors.Surface
+    $grid.Padding=New-Object Windows.Forms.Padding(20,14,20,12)
+    Set-PPRoundedControl $grid 14
+    # The overview scales its charts to the window instead of creating a scroll
+    # extent. Logs and maintenance output retain their own scrolling controls.
+    $Page.AutoScroll=$false
+    $grid.Dock='Fill'
     $grid.RowStyles[0].SizeType = 'AutoSize'
     $Page.Controls.Add($grid)
-    $heading = New-PPMenuHeading 'LIVE TELEMETRY' 'Mining overview' 'Waiting for telemetry.'
-    $freshness = $heading.GetControlFromPosition(0,2)
+    $heading = New-PPMenuGrid 2 @(0,0)
+    $heading.ColumnStyles[1].SizeType='Absolute'
+    $heading.ColumnStyles[1].Width=0
+    $heading.AutoSize=$true
+    $heading.AutoSizeMode='GrowAndShrink'
+    $heading.Margin=New-Object Windows.Forms.Padding(0,0,0,16)
+    foreach ($row in $heading.RowStyles) { $row.SizeType='AutoSize' }
+    $overviewTitle = New-PPMenuLabel 'Mining Overview' 23 'Text' -Bold -Tight
+    $overviewTitle.AutoSize=$true
+    $overviewTitle.Margin=New-Object Windows.Forms.Padding(0,0,0,6)
+    $overviewTitle.UseCompatibleTextRendering=$false
+    $heading.Controls.Add($overviewTitle,0,0)
+    $health = New-Object Windows.Forms.FlowLayoutPanel
+    $health.AutoSize=$true
+    $health.AutoSizeMode='GrowAndShrink'
+    $health.Dock='Top'
+    $health.WrapContents=$false
+    $health.Margin=New-Object Windows.Forms.Padding(0)
+    $gpuStatus = New-PPMenuLabel 'GPU: Connecting' 9 'Muted'
+    $minerStatus = New-PPMenuLabel 'Miner: Connecting' 9 'Muted'
+    $gpuStatus.AutoSize=$minerStatus.AutoSize=$true
+    $gpuStatus.Margin=New-Object Windows.Forms.Padding(0,0,20,0)
+    $health.Controls.Add($gpuStatus)
+    $health.Controls.Add($minerStatus)
+    $heading.Controls.Add($health,0,1)
+    $update = New-PPMenuButton 'Update WildRig' -Primary
+    $update.Visible=$false
+    $update.Width=136
+    $update.Anchor='Top,Right'
+    $update.Margin=New-Object Windows.Forms.Padding(12,0,0,0)
+    $update.Add_Click({ Request-PPUpdate })
+    $heading.Controls.Add($update,1,0)
+    $heading.SetRowSpan($update,2)
     $grid.Controls.Add($heading,0,0)
 
-    $banner = New-PPMenuGrid 3 @(0)
-    $banner.ColumnStyles[0].SizeType = 'Absolute'
-    $banner.ColumnStyles[0].Width = 144
-    $banner.ColumnStyles[2].SizeType = 'Absolute'
-    $banner.ColumnStyles[2].Width = 120
-    $banner.BackColor = $script:menuColors.Surface
-    $banner.Padding = New-Object Windows.Forms.Padding(10,8,12,8)
-    $banner.Margin = New-Object Windows.Forms.Padding(0,0,0,12)
-    $status = New-PPMenuLabel 'Connecting' 9 'Muted' -Bold
-    $status.BackColor = $script:menuColors.Input
-    $status.TextAlign = 'MiddleCenter'
-    $status.Dock = 'Fill'
-    $status.Margin = New-Object Windows.Forms.Padding(0,0,12,0)
-    $policy = New-PPMenuLabel 'Waiting for the mining controller' 10 'Text'
-    $policy.Dock = 'Fill'
-    $policy.TextAlign = 'MiddleLeft'
-    $policy.AutoEllipsis = $true
-    $banner.Controls.Add($status,0,0)
-    $banner.Controls.Add($policy,1,0)
-    $mineButton = New-PPMenuButton 'Mine now' -Primary
-    $mineButton.Dock = 'Fill'
-    $mineButton.Margin = New-Object Windows.Forms.Padding(8,0,0,0)
+    $sections=New-PPMenuGrid 2 @(0)
+    $performance=New-PPMenuGrid 1 @(36,70,84,0)
+    $mining=New-PPMenuGrid 1 @(36,70,84,0)
+    $performance.Margin=New-Object Windows.Forms.Padding(0,0,12,0)
+    $mining.Margin=New-Object Windows.Forms.Padding(12,0,0,0)
+    $sections.Controls.Add($performance,0,0); $sections.Controls.Add($mining,1,0)
+    $grid.Controls.Add($sections,0,1)
+    $performanceTitle=New-PPMenuLabel 'Performance' 15 'Text' -Bold -Tight
+    $performanceTitle.Dock='Fill'; $performance.Controls.Add($performanceTitle,0,0)
+    $miningHeading=New-PPMenuGrid 2 @(0)
+    $miningHeading.ColumnStyles[1].SizeType='Absolute'; $miningHeading.ColumnStyles[1].Width=120
+    $miningTitle=New-PPMenuLabel 'Mining' 15 'Text' -Bold -Tight
+    $miningTitle.Dock='Fill'; $miningHeading.Controls.Add($miningTitle,0,0)
+    $mineButton=New-PPMenuButton 'Mine now' -Primary
+    $mineButton.Dock='Fill'; $mineButton.Margin=New-Object Windows.Forms.Padding(0,0,0,4)
     $mineButton.Add_Click({ Switch-PPMining })
-    $banner.Controls.Add($mineButton,2,0)
-    $grid.Controls.Add($banner,0,1)
+    $miningHeading.Controls.Add($mineButton,1,0); $mining.Controls.Add($miningHeading,0,0)
 
-    $metrics = New-PPMenuGrid 3 @(0)
-    $hashrate = New-PPMenuMetric 'HASHRATE' 'Current PearlHash work'
-    $hashrate.Value.ForeColor = $script:menuColors.Accent
-    $temperature = New-PPMenuMetric 'GPU TEMPERATURE' 'Hottest selected GPU'
-    $shares = New-PPMenuMetric 'ACCEPTED SHARES' 'Current miner session'
-    $shares.Card.Margin = New-Object Windows.Forms.Padding(0,0,0,10)
-    $metrics.Controls.Add($hashrate.Card,0,0)
-    $metrics.Controls.Add($temperature.Card,1,0)
-    $metrics.Controls.Add($shares.Card,2,0)
-    $grid.Controls.Add($metrics,0,2)
+    $performanceMetrics=New-PPMenuGrid 2 @(0)
+    $hashrate=New-PPInlineMetric 'Hashrate' ''
+    $hashrate.Value.ForeColor=$script:menuColors.Accent
+    $temperature=New-PPInlineMetric 'Temperature' ''
+    $performanceMetrics.Controls.Add($hashrate.Card,0,0); $performanceMetrics.Controls.Add($temperature.Card,1,0)
+    $performance.Controls.Add($performanceMetrics,0,1)
+    $miningMetrics=New-PPMenuGrid 2 @(0)
+    $shares=New-PPInlineMetric 'Accepted shares' ''
+    $poolMetric=New-PPInlineMetric 'Pool' ''
+    $poolMetric.Value.Font=New-Object Drawing.Font('Segoe UI Semibold',15)
+    $miningMetrics.Controls.Add($shares.Card,0,0); $miningMetrics.Controls.Add($poolMetric.Card,1,0)
+    $mining.Controls.Add($miningMetrics,0,1)
 
-    $details = New-PPMenuGrid 2 @(0)
-    $session = New-PPMenuGrid 1 @(31,156,0)
-    $session.Padding = New-Object Windows.Forms.Padding(15,12,15,12)
-    $session.BackColor = $script:menuColors.Surface
-    $session.Margin = New-Object Windows.Forms.Padding(0,0,5,0)
-    $title = New-PPMenuLabel 'Session & pool' 12 'Text' -Bold
-    $title.Dock = 'Fill'
-    $session.Controls.Add($title,0,0)
-    $rows = New-PPMenuGrid 2 (@(26) * 6)
-    $rows.ColumnStyles[0].Width = 44
-    $rows.ColumnStyles[1].Width = 56
-    $sessionValues = @{}
-    $row = 0
-    foreach ($entry in @(
-        @('Pool connection','PoolConnected'), @('Rejected shares','Rejected'),
-        @('Stale shares','Stale'), @('Miner uptime','MinerUptimeSeconds'),
-        @('Container uptime','ContainerUptimeSeconds'), @('Last share (UTC)','LastShareUtc')
-    )) {
-        $key = New-PPMenuLabel $entry[0] 9 'Muted'
-        $value = New-PPMenuLabel '—' 9 'Text' -Bold
-        $value.AutoEllipsis = $true
-        $key.Dock = $value.Dock = 'Fill'
-        $rows.Controls.Add($key,0,$row)
-        $rows.Controls.Add($value,1,$row++)
-        $sessionValues[$entry[1]] = $value
-    }
-    $session.Controls.Add($rows,0,1)
-    $sessionNotes = New-PPMenuTextBox
-    $sessionNotes.Margin = New-Object Windows.Forms.Padding(0,4,0,0)
-    $session.Controls.Add($sessionNotes,0,2)
-    $details.Controls.Add($session,0,0)
+    $gpu=New-PPMenuGrid 1 @(26,0)
+    $gpuPower=New-PPMenuLabel 'GPU activity unavailable' 9 'Muted'
+    $gpuPower.Dock='Fill'; $gpuPower.AutoEllipsis=$true
+    $gpuReadout=New-PPReadout
+    $gpuNotes=$gpuReadout.Text
+    $gpuReadout.Host.Margin=New-Object Windows.Forms.Padding(0,4,0,4)
+    $gpu.Controls.Add($gpuPower,0,0); $gpu.Controls.Add($gpuReadout.Host,0,1)
+    $performance.Controls.Add($gpu,0,2)
 
-    $gpu = New-PPMenuGrid 1 @(31,29,26,8,33,0)
-    $gpu.Padding = New-Object Windows.Forms.Padding(15,12,15,12)
-    $gpu.BackColor = $script:menuColors.Surface
-    $gpu.Margin = New-Object Windows.Forms.Padding(5,0,0,0)
-    $title = New-PPMenuLabel 'GPU activity' 12 'Text' -Bold
-    $title.Dock = 'Fill'
-    $gpu.Controls.Add($title,0,0)
-    $gpuName = New-PPMenuLabel 'Waiting for NVIDIA telemetry' 12 'Text' -Bold
-    $gpuName.AutoEllipsis = $true
-    $gpuName.Dock = 'Fill'
-    $gpu.Controls.Add($gpuName,0,1)
-    $gpuUsage = New-PPMenuLabel 'Utilization   —' 9 'Muted'
-    $gpuUsage.Dock = 'Fill'
-    $gpu.Controls.Add($gpuUsage,0,2)
-    $meter = New-Object Windows.Forms.Panel
-    $meter.Margin = New-Object Windows.Forms.Padding(0)
-    $meter.Dock = 'Fill'
-    $meter.BackColor = $script:menuColors.Hover
-    $meter.Tag = 0
-    $fill = New-Object Windows.Forms.Panel
-    $fill.BackColor = $script:menuColors.Accent
-    $fill.Dock = 'Left'
-    $fill.Width = 0
-    $meter.Controls.Add($fill)
-    $meter.Add_SizeChanged({ $fill.Width = [int]($meter.ClientSize.Width * $meter.Tag / 100) }.GetNewClosure())
-    $gpu.Controls.Add($meter,0,3)
-    $gpuPower = New-PPMenuLabel 'Power   —' 9 'Muted'
-    $gpuPower.AutoEllipsis = $true
-    $gpuPower.Dock = 'Fill'
-    $gpuPower.TextAlign = 'MiddleLeft'
-    $gpu.Controls.Add($gpuPower,0,4)
-    $gpuNotes = New-PPMenuTextBox
-    $gpuNotes.Margin = New-Object Windows.Forms.Padding(0)
-    $gpu.Controls.Add($gpuNotes,0,5)
-    $details.Controls.Add($gpu,1,0)
-    $grid.Controls.Add($details,0,3)
+    $session=New-PPMenuGrid 1 @(26,0)
+    $status=New-PPMenuLabel 'Connecting' 9 'Muted' -Bold
+    $status.Dock='Fill'; $status.AutoEllipsis=$true
+    $session.Controls.Add($status,0,0)
+    $sessionValues=@{PoolConnected=$poolMetric.Value}
+    $sessionReadout=New-PPReadout
+    $sessionNotes=$sessionReadout.Text
+    $sessionReadout.Host.Margin=New-Object Windows.Forms.Padding(0,2,0,0)
+    $session.Controls.Add($sessionReadout.Host,0,1)
+    $mining.Controls.Add($session,0,2)
 
-    [pscustomobject]@{ Status=$status; Policy=$policy; MineButton=$mineButton; Hashrate=$hashrate; Temperature=$temperature; Shares=$shares;
-        Session=$sessionValues; SessionNotes=$sessionNotes; GpuName=$gpuName; GpuUsage=$gpuUsage;
-        GpuMeter=$meter; GpuFill=$fill; GpuPower=$gpuPower; GpuNotes=$gpuNotes; Freshness=$freshness }
+    $temperatureHost=New-Object Windows.Forms.Panel
+    $temperatureHost.Dock='Fill'; $temperatureHost.Margin=New-Object Windows.Forms.Padding(0)
+    $miningHost=New-Object Windows.Forms.Panel
+    $miningHost.Dock='Fill'; $miningHost.Margin=New-Object Windows.Forms.Padding(0)
+    $performance.Controls.Add($temperatureHost,0,3); $mining.Controls.Add($miningHost,0,3)
+    $temperaturePlot=Add-PPHistoryPage $temperatureHost -Compact -Embedded
+    $miningPlot=Add-PPMiningChart $miningHost -Embedded
+    [pscustomobject]@{Status=$status;MineButton=$mineButton;Hashrate=$hashrate;Temperature=$temperature;Shares=$shares;
+        Session=$sessionValues;SessionNotes=$sessionNotes;
+        GpuPower=$gpuPower;GpuNotes=$gpuNotes;Title=$overviewTitle;GpuStatus=$gpuStatus;MinerStatus=$minerStatus;Update=$update;
+        Heading=$heading;TemperaturePlot=$temperaturePlot;MiningPlot=$miningPlot;Performance=$performance;Mining=$mining;Sections=$sections;Body=$grid;
+        GpuReadout=$gpuReadout;SessionReadout=$sessionReadout}
 }
 
 function Set-PPMenuText {
@@ -457,10 +453,44 @@ function Update-PPStatisticsPage {
         $ReadingSnapshot=$Snapshot, [DateTime]$NowUtc=[DateTime]::UtcNow)
     $gpuAge = Get-PPTelemetryFreshness $Gpu $NowUtc
     $minerAge = Get-PPTelemetryFreshness $ReadingSnapshot $NowUtc
+    $canUpdate=Test-PPUpdateAvailable $ReadingSnapshot $NowUtc
+    $Page.Update.Visible=$canUpdate
+    $Page.Heading.ColumnStyles[1].Width=if ($canUpdate) { 148 } else { 0 }
+    $Page.Update.Enabled=$canUpdate -and -not (Get-PPOption $ReadingSnapshot 'Operation')
     $gpuFresh = $gpuAge.Fresh -and (Get-PPOption $Gpu 'Available' $false)
-    $gpuStatus = if ($gpuAge.Fresh -and -not $gpuFresh) { 'Unavailable' } else { $gpuAge.Text }
-    Set-PPMenuText $Page.Freshness ('GPU: {0} · Miner: {1}' -f $gpuStatus,$minerAge.Text)
-    $Page.Freshness.ForeColor = $script:menuColors[$(if ($gpuFresh -and $minerAge.Fresh) { 'Muted' } else { 'Warning' })]
+    $gpuHealth='Ready'; $gpuTone='Accent'
+    if (-not $gpuAge.Fresh) {
+        $gpuHealth=if ($null -eq $gpuAge.AgeSeconds) { 'Connecting' } else { 'Stale' }
+        $gpuTone=if ($null -eq $gpuAge.AgeSeconds) { 'Muted' } else { 'Warning' }
+    } elseif (-not $gpuFresh) { $gpuHealth='Unavailable'; $gpuTone='Warning' }
+    elseif ((Get-PPOption $ThermalState 'Warning') -eq 'Cooling') { $gpuHealth='Cooling'; $gpuTone='Warning' }
+    elseif ((Get-PPOption $ThermalState 'Warning') -eq 'NearLimit') { $gpuHealth='Heat warning'; $gpuTone='Warning' }
+    $minerHealth='Ready'; $minerTone='Accent'
+    if ($UnavailableStatus -like 'ERROR:*') { $minerHealth='Offline'; $minerTone='Warning' }
+    elseif (-not $minerAge.Fresh) {
+        $minerHealth=if ($null -eq $minerAge.AgeSeconds) { 'Connecting' } else { 'Stale' }
+        $minerTone=if ($null -eq $minerAge.AgeSeconds) { 'Muted' } else { 'Warning' }
+    } else {
+        switch (Get-PPOption $ReadingSnapshot 'State') {
+            'MINING' { $minerHealth='Mining' }
+            'STARTING' { $minerHealth='Starting'; $minerTone='Muted' }
+            'UPDATING' { $minerHealth='Busy'; $minerTone='Muted' }
+            'STOPPING' { $minerHealth='Stopping'; $minerTone='Muted' }
+            'RECOVERING' { $minerHealth='Recovering'; $minerTone='Warning' }
+            'ERROR' { $minerHealth='Needs attention'; $minerTone='Warning' }
+            'DOCKER_UNAVAILABLE' { $minerHealth='Docker unavailable'; $minerTone='Warning' }
+            'GPU_UNAVAILABLE' { $minerHealth='GPU unavailable'; $minerTone='Warning' }
+            'NOT_CONFIGURED' { $minerHealth='Setup needed'; $minerTone='Warning' }
+            { $_ -in @('STOPPED','PAUSED') } {
+                if (-not (Get-PPOption $ReadingSnapshot 'Installed')) { $minerHealth='Setup needed'; $minerTone='Warning' }
+            }
+            default { $minerHealth='Connecting'; $minerTone='Muted' }
+        }
+    }
+    Set-PPMenuText $Page.GpuStatus ('GPU: '+$gpuHealth)
+    Set-PPMenuText $Page.MinerStatus ('Miner: '+$minerHealth)
+    $Page.GpuStatus.ForeColor=$script:menuColors[$gpuTone]
+    $Page.MinerStatus.ForeColor=$script:menuColors[$minerTone]
     if (-not $minerAge.Fresh) { $Snapshot=$null }
     $state = Get-PPOption $Snapshot 'State' 'CONNECTING'
     $status = switch ($state) {
@@ -477,24 +507,24 @@ function Update-PPStatisticsPage {
         $statusBackground = 'WarningSoft'
     }
     if ($UnavailableStatus -like 'ERROR:*') { $status = 'Controller offline'; $statusTone = 'Warning'; $statusBackground = 'WarningSoft' }
-    Set-PPMenuText $Page.Status $status
+    $statusText=if ($Snapshot -and $Policy) { $Policy } else { $status }
+    if ($UnavailableStatus -like 'ERROR:*') { $statusText='Controller offline' }
+    Set-PPMenuText $Page.Status $statusText
     $Page.Status.ForeColor = $script:menuColors[$statusTone]
-    $Page.Status.BackColor = $script:menuColors[$statusBackground]
-    Set-PPMenuText $Page.Policy $(if ($Snapshot) { $Policy } else { $UnavailableStatus })
+    $Page.Status.BackColor = $script:menuColors.Surface
 
     $telemetry = Get-PPOption $Snapshot 'Telemetry'
     $rate = Get-PPOption $telemetry 'Hashrate'
-    $average = Get-PPOption $telemetry 'AverageHashrate'
     $temperature = if ($gpuFresh) { Get-PPOption $Gpu 'TemperatureC' } else { $null }
     $accepted = Get-PPOption $telemetry 'Accepted'
     Set-PPMenuText $Page.Hashrate.Value $(if ($null -ne $rate) { '{0:N1} TH/s' -f ($rate / 1e12) } else { '—' })
-    Set-PPMenuText $Page.Hashrate.Hint $(if ($null -ne $average) { '60-second average  {0:N1} TH/s' -f ($average / 1e12) } else { 'Current PearlHash work' })
+
     Set-PPMenuText $Page.Temperature.Value $(if ($null -ne $temperature) { '{0:N0} °C' -f $temperature } else { '—' })
     $heatWarning = if ($gpuFresh) { Get-PPOption $ThermalState 'Warning' 'Unavailable' } else { 'Unavailable' }
     $heatHint = switch ($heatWarning) {
         'Cooling' { 'Cooling · resume at {0} °C' -f ($TemperatureLimitC - 10) }
         'NearLimit' { 'Heat warning · cutoff {0} °C' -f $TemperatureLimitC }
-        'Normal' { 'Hottest selected GPU' }
+        'Normal' { '' }
         default { if ($null -ne $gpuAge.AgeSeconds -and -not $gpuAge.Fresh) { $gpuAge.Text } else { 'Temperature unavailable' } }
     }
     Set-PPMenuText $Page.Temperature.Hint $heatHint
@@ -502,71 +532,65 @@ function Update-PPStatisticsPage {
     $Page.Temperature.Value.ForeColor = $script:menuColors[$heatTone]
     $Page.Temperature.Hint.ForeColor = $script:menuColors[$(if ($heatTone -eq 'Warning') { 'Warning' } else { 'Muted' })]
     Set-PPMenuText $Page.Shares.Value $(if ($null -ne $accepted) { '{0:N0}' -f $accepted } else { '—' })
-
     $pool = Get-PPOption $telemetry 'PoolConnected'
     Set-PPMenuText $Page.Session.PoolConnected $(if ($pool -eq $true) { 'Connected' } elseif ($pool -eq $false) { 'Disconnected' } else { '—' })
-    foreach ($key in @('Rejected','Stale','MinerUptimeSeconds','ContainerUptimeSeconds','LastShareUtc')) {
-        $value = Get-PPOption $telemetry $key
-        $formatted = if ($key.EndsWith('Seconds')) { Format-PPDuration $value } elseif ($null -eq $value) { '—' } else { [string]$value }
-        Set-PPMenuText $Page.Session[$key] $formatted
-    }
+    $Page.Session.PoolConnected.ForeColor=$script:menuColors[$(if ($pool -eq $true) { 'Accent' } elseif ($pool -eq $false) { 'Warning' } else { 'Muted' })]
     $session = @()
-    $installed = Get-PPOption $Snapshot 'Installed'
-    $available = Get-PPOption $Snapshot 'Available'
-    if ($installed) { $session += 'Installed WildRig   ' + $installed.Version }
-    if ($available) { $session += 'Available WildRig   ' + $available.Version }
     if ($telemetry -and $telemetry.RecentErrors) { $session += @('','Recent miner messages') + $telemetry.RecentErrors }
-    if ($Snapshot -and $Snapshot.Error) { $session += @('', $Snapshot.Error) }
+    if ($Snapshot -and $Snapshot.Error) { $session += $Snapshot.Error }
+    if ($UnavailableStatus -like 'ERROR:*') { $session += $UnavailableStatus }
+    $Page.SessionNotes.ForeColor=$script:menuColors.Warning
     Set-PPMenuText $Page.SessionNotes ($session -join "`r`n")
 
     $devices = @(if ($gpuFresh) { $Gpu.Gpus })
     $primary = if ($devices.Count) { $devices[0] } else { $null }
     $usage = Get-PPOption $primary 'Utilization'
     $power = Get-PPGpuPower $Gpu $NowUtc
-    Set-PPMenuText $Page.GpuName (Get-PPOption $primary 'Name' 'Waiting for NVIDIA telemetry')
-    Set-PPMenuText $Page.GpuUsage $(if ($null -ne $usage) { 'Utilization   {0:N0}%' -f $usage } else { 'Utilization   —' })
-    $efficiency = Get-PPPowerEfficiency $Snapshot $Gpu $NowUtc
-    $powerText = if ($efficiency) { 'Selected GPUs  {0:N0} W · {1:N2} TH/W' -f $efficiency.PowerWatts,($efficiency.HashesPerWatt / 1e12) }
-        elseif ($null -ne $power) { 'Power draw  {0:N0} W · Efficiency —' -f $power } else { 'Power draw  — · Efficiency —' }
-    Set-PPMenuText $Page.GpuPower $powerText
-    $Page.GpuMeter.Tag = [Math]::Max(0,[Math]::Min(100,[double]$usage))
-    $Page.GpuFill.Width = [int]($Page.GpuMeter.ClientSize.Width * $Page.GpuMeter.Tag / 100)
-    $additional = @('This run: heat stops {0} · restarts {1}' -f (Get-PPOption $ThermalState 'Cutoffs' 0),(Get-PPOption $ThermalState 'Restarts' 0))
-    $insights = Get-PPCoolingInsights $ThermalState $NowUtc
-    $peak = if ($null -ne $insights.PeakTemperatureC) { '{0:N0} °C' -f $insights.PeakTemperatureC } else { '—' }
-    $additional += 'Peak temperature (this run): {0}' -f $peak
-    $additional += 'Cooling time: {0}{1}' -f (Format-PPDuration $insights.TotalCoolingSeconds),$(if ($insights.CoolingActive) { ' (ongoing)' } else { '' })
-    $additional += 'Average cooldown: {0}' -f (Format-PPDuration $insights.AverageCooldownSeconds)
+    $activity=@()
+    if ($null -ne $usage) { $activity += '{0:N0}% utilization' -f $usage }
+    if ($null -ne $power) { $activity += '{0:N0} W' -f $power }
+    Set-PPMenuText $Page.GpuPower $(if ($activity.Count) { $activity -join ' · ' } else { 'GPU activity unavailable' })
+    $additional=@()
+    $cutoffs=Get-PPOption $ThermalState 'Cutoffs' 0
+    $restarts=Get-PPOption $ThermalState 'Restarts' 0
+    if ($cutoffs -gt 0 -or $restarts -gt 0) { $additional += 'This run: heat stops {0} · restarts {1}' -f $cutoffs,$restarts }
     if ($heatWarning -eq 'Cooling') { $additional += 'Heat protection: waiting for {0} °C or below.' -f ($TemperatureLimitC - 10) }
     elseif ($heatWarning -eq 'NearLimit') { $additional += 'Heat warning: mining stops at {0} °C.' -f $TemperatureLimitC }
-    $additional += ''
-    $additional += @(foreach ($card in ($devices | Select-Object -Skip 1)) {
-        $utilization = if ($null -ne $card.Utilization) { '{0:N0}%' -f $card.Utilization } else { '—' }
-        $power = if ($null -ne $card.PowerWatts) { '{0:N0} W' -f $card.PowerWatts } else { '—' }
-        $card.Name
-        "Utilization  $utilization    •    Power  $power"
-        ''
-    })
     Set-PPMenuText $Page.GpuNotes ($additional -join "`r`n")
 }
 
 function Add-PPHistoryPage {
-    param($Page)
+    param($Page, [switch]$Compact, [switch]$Embedded)
     Add-Type -AssemblyName System.Windows.Forms.DataVisualization
     $grid = New-PPMenuGrid 1 @(85,0,52)
     $grid.RowStyles[0].SizeType = 'AutoSize'
     $Page.Controls.Add($grid)
-    $grid.Controls.Add((New-PPMenuHeading 'GPU HISTORY' 'Temperature history' 'Last 15 minutes · hottest selected GPU · local time'),0,0)
+    $historyHeading=New-PPMenuHeading '' $(if ($Compact) { 'Temperature' } else { 'Temperature History' }) 'Live · last 15 minutes'
+    if ($Compact) {
+        $historyHeading.Dispose()
+        $historyHeading=New-PPChartHeading 'Temperature' 'Live · last 15 minutes'
+        $grid.RowStyles[0].SizeType='Absolute'; $grid.RowStyles[0].Height=56
+        $grid.Padding=New-Object Windows.Forms.Padding(16,14,16,12)
+        $grid.BackColor=$script:menuColors.Surface
+        Set-PPRoundedControl $grid 14
+    }
+    $grid.Controls.Add($historyHeading,0,0)
+    if ($Embedded) {
+        $grid.Padding=New-Object Windows.Forms.Padding(0)
+        $grid.RowStyles[0].SizeType='Absolute'; $grid.RowStyles[0].Height=0; $historyHeading.Visible=$false
+        $grid.RowStyles[2].Height=26
+    }
     $chart = New-Object Windows.Forms.DataVisualization.Charting.Chart
     $chart.Dock = 'Fill'
     $chart.Margin = New-Object Windows.Forms.Padding(0)
     $chart.BackColor = $script:menuColors.Surface
     $chart.ForeColor = $script:menuColors.Text
+    [Windows.Forms.Control].GetProperty('DoubleBuffered',[Reflection.BindingFlags]'Instance,NonPublic').SetValue($chart,$true,$null)
     $area = New-Object Windows.Forms.DataVisualization.Charting.ChartArea('Temperature')
     $area.BackColor = $script:menuColors.Console
     foreach ($axis in @($area.AxisX,$area.AxisY)) {
         $axis.LineColor = $axis.MajorTickMark.LineColor = $script:menuColors.Border
-        $axis.MajorGrid.LineColor = $script:menuColors.Hover
+        $axis.MajorGrid.LineColor = $script:menuColors.Surface
         $axis.LabelStyle.ForeColor = $axis.TitleForeColor = $script:menuColors.Muted
         $axis.LabelStyle.Font = New-Object Drawing.Font('Segoe UI',9)
     }
@@ -575,6 +599,14 @@ function Add-PPHistoryPage {
     $area.AxisX.IntervalType = 'Minutes'
     $area.AxisY.Title = 'Temperature (°C)'
     $area.AxisY.Interval = 10
+    if ($Compact) {
+        $area.AxisY.Interval=20
+        $area.AxisY.Title=''
+        $area.AxisY.LabelStyle.Format='0°'
+        foreach ($axis in @($area.AxisX,$area.AxisY)) { $axis.IsLabelAutoFit=$false; $axis.LabelStyle.Font=New-Object Drawing.Font('Segoe UI',8) }
+    }
+    $area.AxisX.MajorGrid.Enabled=$false
+    $area.AxisY.MajorTickMark.Enabled=$false
     $chart.ChartAreas.Add($area)
     $legend = New-Object Windows.Forms.DataVisualization.Charting.Legend
     $legend.Docking = 'Bottom'
@@ -594,9 +626,11 @@ function Add-PPHistoryPage {
         if ($name -like 'Heat*') { $series.MarkerSize=10; $series.MarkerStyle=if ($name -eq 'Heat stops') { 'Triangle' } else { 'Diamond' } }
         if ($name -eq 'Temperature') { $series.MarkerStyle='Circle'; $series.MarkerSize=3 }
         $series.ToolTip = '#VALX{HH:mm:ss}: #VALY{0} °C'
+        if ($Compact) { $series.IsVisibleInLegend=$false }
         $chart.Series.Add($series)
     }
     $grid.Controls.Add($chart,0,1)
+    if ($Compact) { Set-PPChartGeometry $chart }
     $footer = New-PPMenuGrid 1 @(26,26)
     $freshness = New-PPMenuLabel 'Waiting for GPU telemetry.' 9 'Muted'
     $freshness.Dock = 'Fill'
@@ -607,8 +641,10 @@ function Add-PPHistoryPage {
     $insights.TextAlign='MiddleLeft'
     $insights.AutoEllipsis=$true
     $footer.Controls.Add($insights,0,1)
+    if ($Embedded) { $insights.Visible=$false; $footer.RowStyles[1].Height=0 }
     $grid.Controls.Add($footer,0,2)
-    [pscustomobject]@{ Chart=$chart; Freshness=$freshness; Insights=$insights; LastRenderUtc=[DateTime]::MinValue }
+    [pscustomobject]@{ Chart=$chart; Freshness=$freshness; Insights=$insights; LastRenderUtc=[DateTime]::MinValue;
+        LastPlotUtc=[DateTime]::MinValue; PlotRevision=-1; PlotLimit=0; Compact=[bool]$Compact }
 }
 
 function Update-PPHistoryPage {
@@ -621,10 +657,16 @@ function Update-PPHistoryPage {
         (Format-PPDuration $insights.TotalCoolingSeconds),(Format-PPDuration $insights.AverageCooldownSeconds))
     $age = Get-PPTelemetryFreshness $Gpu $NowUtc
     $available = $age.Fresh -and (Get-PPOption $Gpu 'Available' $false)
-    $detail = if ($age.Fresh -and -not $available) { 'Unavailable' } else { $age.Text }
-    Set-PPMenuText $Page.Freshness ('GPU {0}: {1} · Gaps indicate missing readings.' -f $History.GpuList,$detail)
-    $Page.Freshness.ForeColor=$script:menuColors[$(if ($available) { 'Muted' } else { 'Warning' })]
+    $detail = if ($available) { 'Ready' } elseif ($age.Fresh) { 'Unavailable' } elseif ($null -eq $age.AgeSeconds) { 'Connecting' } else { 'Stale' }
+    $footerText=if ($Page.Compact) { '{0} °C cutoff / {1} °C resume' -f $LimitC,($LimitC-10) } else { $detail }
+    Set-PPMenuText $Page.Freshness $footerText
+    $Page.Freshness.ForeColor=$script:menuColors[$(if ($Page.Compact) { 'Muted' } elseif ($available) { 'Accent' } else { 'Warning' })]
+    if ($Page.PlotRevision -eq $History.Revision -and $Page.PlotLimit -eq $LimitC -and ($NowUtc-$Page.LastPlotUtc).TotalSeconds -lt 10) { return }
+    $Page.PlotRevision=$History.Revision; $Page.PlotLimit=$LimitC; $Page.LastPlotUtc=$NowUtc
     $chart = $Page.Chart
+    $chart.SuspendLayout()
+    foreach ($series in $chart.Series) { $series.Points.SuspendUpdates() }
+    try {
     foreach ($series in $chart.Series) { $series.Points.Clear() }
     $start = $NowUtc.AddMinutes(-15).ToLocalTime().ToOADate()
     $end = $NowUtc.ToLocalTime().ToOADate()
@@ -655,6 +697,10 @@ function Update-PPHistoryPage {
         $y=if ($sample) { $sample.TemperatureC } elseif ($event.Kind -eq 'Stop') { $LimitC } else { $LimitC - 10 }
         $series=$chart.Series[$(if ($event.Kind -eq 'Stop') { 'Heat stops' } else { 'Heat restarts' })]
         [void]$series.Points.AddXY($event.At.ToLocalTime().ToOADate(),[double]$y)
+    }
+    } finally {
+        foreach ($series in $chart.Series) { $series.Points.ResumeUpdates() }
+        $chart.ResumeLayout($true)
     }
 }
 
@@ -751,7 +797,7 @@ function Add-PPSettingsPage {
     $startup.Text = 'Start PearlPilot when I sign in'
     $startup.Checked = [bool]$config.StartWithWindows
     $updates = New-Object Windows.Forms.CheckBox
-    $updates.Text = 'Automatically update WildRig when idle'
+    $updates.Text = 'Auto-update WildRig when idle'
     $updates.Checked = [bool]$config.AutomaticUpdates
     foreach ($box in @($automatic,$startup,$updates)) {
         $box.Dock = 'Fill'
@@ -817,13 +863,13 @@ function Add-PPSettingsPage {
 
 function Add-PPBackendPage {
     param($Page, [string]$PanelId)
-    $grid = New-PPMenuGrid 1 @(85,114,90,0)
+    $grid = New-PPMenuGrid 1 @(85,114,46,0)
     $grid.RowStyles[0].SizeType = 'AutoSize'
     $Page.Controls.Add($grid)
-    $grid.Controls.Add((New-PPMenuHeading 'DOCKER BACKEND' 'WildRig control center' 'Manage releases, check prerequisites, and benchmark your miner.'),0,0)
+    $grid.Controls.Add((New-PPMenuHeading '' 'Maintenance' 'Diagnostics and recovery · mining pauses while these tools are open'),0,0)
     $versions = New-PPMenuGrid 3 @(0)
     $installed = New-PPMenuMetric 'INSTALLED' 'Docker WildRig'
-    $available = New-PPMenuMetric 'AVAILABLE' 'Check for releases'
+    $available = New-PPMenuMetric 'AVAILABLE' 'Checks automatically'
     $operation = New-PPMenuMetric 'CONTROLLER' 'Mining pauses on this page'
     $operation.Value.Font = New-Object Drawing.Font('Segoe UI Semibold',17)
     $operation.Card.Margin = New-Object Windows.Forms.Padding(0,0,0,10)
@@ -832,13 +878,13 @@ function Add-PPBackendPage {
     $versions.Controls.Add($operation.Card,2,0)
     $grid.Controls.Add($versions,0,1)
 
-    $actions = New-PPMenuGrid 4 @(40,40)
+    $actions = New-PPMenuGrid 4 @(40)
     $backendDataRoot = $dataRoot
     $publishIntent = ${function:Publish-PPIntent}
     $showError = ${function:Show-PPTrayError}
     $buttons = @(
-        @('Check for updates','Check'), @('Update','Install'), @('Rollback','Rollback'),
-        @('Diagnostics','Diagnostics'), @('Benchmark 2 × 60s','Benchmark'), @('Retry controller','Retry')
+        @('Diagnostics','Diagnostics'), @('Benchmark 2 × 60s','Benchmark'),
+        @('Rollback','Rollback'), @('Retry controller','Retry')
     )
     for ($index = 0; $index -lt $buttons.Count; $index++) {
         $entry = $buttons[$index]
@@ -867,14 +913,14 @@ function Update-PPBackendPage {
     param($Page, $Snapshot, [string]$UnavailableStatus)
     if (-not $Snapshot) {
         foreach ($card in @($Page.Installed,$Page.Available,$Page.Operation)) { Set-PPMenuText $card.Value '—' }
-        Set-PPMenuText $Page.Available.Hint 'Check for releases'
+        Set-PPMenuText $Page.Available.Hint 'Checks automatically'
         $Page.Available.Hint.ForeColor = $script:menuColors.Muted
         Set-PPMenuText $Page.Details $UnavailableStatus
         return
     }
     Set-PPMenuText $Page.Installed.Value $(if ($Snapshot.Installed) { $Snapshot.Installed.Version } else { '—' })
     Set-PPMenuText $Page.Available.Value $(if ($Snapshot.Available) { $Snapshot.Available.Version } else { '—' })
-    $releaseHint = 'Check for releases'
+    $releaseHint = 'Checks automatically'
     $releaseTone = 'Muted'
     if ($Snapshot.Available) {
         if (-not $Snapshot.Installed -or [version]$Snapshot.Available.Version -gt [version]$Snapshot.Installed.Version) {
@@ -1048,7 +1094,7 @@ function Add-PPLogsPage {
     $header.RowStyles[0].SizeType = 'AutoSize'
     $header.ColumnStyles[1].SizeType = 'Absolute'
     $header.ColumnStyles[1].Width = 112
-    $header.Controls.Add((New-PPMenuHeading 'ACTIVITY LOG' 'Logs' 'Read recent controller and WildRig messages.'),0,0)
+    $header.Controls.Add((New-PPMenuHeading '' 'Logs' 'Recent controller and miner messages'),0,0)
     $clear = New-PPMenuButton 'Clear Logs'
     $clear.Anchor = 'Top,Right'
     $clear.Width = 104
@@ -1132,10 +1178,72 @@ function Add-PPLogsPage {
     }.GetNewClosure())
 }
 
+function Set-PPActivitySection {
+    param($Activity, [ValidateSet('Preferences','Logs','Tools')][string]$Section)
+    $Activity.Section=$Section
+    foreach ($name in $Activity.Panels.Keys) {
+        $selected=$name -eq $Section
+        $Activity.Panels[$name].Visible=$selected
+        $Activity.Buttons[$name].BackColor=$script:menuColors[$(if ($selected) { 'RailActive' } else { 'Surface' })]
+        $Activity.Buttons[$name].ForeColor=$script:menuColors[$(if ($selected) { 'Text' } else { 'Muted' })]
+    }
+}
+
+function Add-PPActivityPage {
+    param($Page, [string]$PanelId, $Form)
+    $grid=New-PPMenuGrid 1 @(50,0)
+    $Page.Controls.Add($grid)
+    $sectionNames=if ($Form) { @('Preferences','Logs','Tools') } else { @('Logs','Tools') }
+    $segments=New-PPMenuGrid $sectionNames.Count @(36)
+    $segments.Margin=New-Object Windows.Forms.Padding(0,0,0,14)
+    $grid.Controls.Add($segments,0,0)
+    $hostPanel=New-Object Windows.Forms.Panel
+    $hostPanel.Dock='Fill'; $hostPanel.Margin=New-Object Windows.Forms.Padding(0)
+    $grid.Controls.Add($hostPanel,0,1)
+    $activity=[pscustomobject]@{ Section=''; Panels=@{}; Buttons=@{}; History=$null; Backend=$null }
+    foreach ($name in $sectionNames) {
+        $panel=New-Object Windows.Forms.Panel
+        $panel.Dock='Fill'; $panel.Visible=$false
+        $hostPanel.Controls.Add($panel); $activity.Panels[$name]=$panel
+        $button=New-PPMenuButton $name
+        $button.Dock='Fill'; $button.FlatAppearance.BorderSize=0
+        $button.Margin=New-Object Windows.Forms.Padding(2,0,2,0)
+        $button.Add_Click({ Set-PPActivitySection $activity $name }.GetNewClosure())
+        $segments.Controls.Add($button); $activity.Buttons[$name]=$button
+    }
+    if ($Form) { Add-PPSettingsPage $Form $activity.Panels.Preferences }
+    Add-PPLogsPage $activity.Panels.Logs
+    $activity.Backend=Add-PPBackendPage $activity.Panels.Tools $PanelId
+    Set-PPActivitySection $activity 'Logs'
+    $activity
+}
+
+function Get-PPMenuPolicyPause {
+    param($Window)
+    if (-not $Window) { return '' }
+    if ($Window.SelectedPage -eq 'Settings') { return 'Settings open' }
+    if ($Window.SelectedPage -eq 'History') {
+        if ($Window.Activity.Section -eq 'Preferences') { return 'Settings open' }
+        if ($Window.Activity.Section -eq 'Tools') { return 'Backend panel open' }
+    }
+    ''
+}
+
 function Set-PPMenuPage {
     param($Window, [string]$Name)
+    if ($Name -in @('Backend','Logs','Settings') -and $Window.Activity) {
+        Set-PPActivitySection $Window.Activity $(if ($Name -eq 'Backend') { 'Tools' } elseif ($Name -eq 'Settings') { 'Preferences' } else { 'Logs' })
+        $Name='History'
+    }
     if ($Window.SelectedPage -eq $Name) { return }
     $Window.SelectedPage = $Name
+    Set-PPMenuText $Window.Title $(if ($Name -eq 'Statistics') { 'Mining Overview' } elseif ($Name -eq 'History') { 'Settings & Activity' } else { 'Settings' })
+    if ($Window.Navigation.ContainsKey('Statistics') -and $Window.Navigation.ContainsKey('History')) {
+        $Window.Navigation.Statistics.Visible=$Name -ne 'Statistics'
+        $Window.Toolbar.ColumnStyles[1].Width=if ($Name -eq 'Statistics') { 0 } else { 108 }
+        $Window.Navigation.History.Visible=$Name -ne 'History'
+        $Window.Toolbar.ColumnStyles[2].Width=if ($Name -eq 'History') { 0 } else { 170 }
+    }
     foreach ($key in $Window.Pages.Keys) {
         $selected = $key -eq $Name
         $Window.Pages[$key].Visible = $selected
@@ -1145,7 +1253,7 @@ function Set-PPMenuPage {
 }
 
 function Show-PPMenu {
-    param([string]$InitialTab='Statistics', [switch]$Setup)
+    param([string]$InitialTab='Statistics', [switch]$Setup, [switch]$Offscreen)
     if ($script:menuWindow) {
         Set-PPMenuPage $script:menuWindow $InitialTab
         if ($script:menuWindow.Form.WindowState -eq 'Minimized') { $script:menuWindow.Form.WindowState = 'Normal' }
@@ -1154,90 +1262,73 @@ function Show-PPMenu {
     }
 
     $form = New-Object Windows.Forms.Form
-    $form.Text = 'Menu'
+    $form.Text = 'PearlPilot'
     $form.StartPosition = 'CenterScreen'
+    if ($Offscreen) { $form.StartPosition='Manual'; $form.Location=New-Object Drawing.Point(-20000,-20000); $form.ShowInTaskbar=$false }
     $form.Font = New-Object Drawing.Font('Segoe UI',10)
     $form.BackColor = $script:menuColors.Canvas
     $form.ForeColor = $script:menuColors.Text
     $form.AutoScaleDimensions = New-Object Drawing.SizeF(96,96)
     $form.AutoScaleMode = 'Dpi'
-    $form.ClientSize = New-Object Drawing.Size(990,660)
-    $form.MinimumSize = New-Object Drawing.Size(830,565)
+    $form.ClientSize = New-Object Drawing.Size(1180,800)
+    $form.MinimumSize = New-Object Drawing.Size(940,700)
     $form.Add_HandleCreated({ Set-PPDarkCaption $this })
     $form.Add_Shown({ $this.Activate() })
     $form.SuspendLayout()
 
-    $layout = New-PPMenuGrid 2 @(0)
-    $layout.ColumnStyles[0].SizeType = 'Absolute'
-    $layout.ColumnStyles[0].Width = 194
+    $layout=New-PPMenuGrid 1 @(60,0)
+    $layout.Padding=New-Object Windows.Forms.Padding(28,14,28,20)
     $form.Controls.Add($layout)
-    $rail = New-PPMenuGrid 1 @(70,28,46,46,46,46,46,0,38)
-    $rail.BackColor = $script:menuColors.Rail
-    $rail.Padding = New-Object Windows.Forms.Padding(14,22,14,12)
-    $layout.Controls.Add($rail,0,0)
-    $brand = New-PPMenuGrid 2 @(42,0)
-    $brand.ColumnStyles[0].SizeType = 'Absolute'
-    $brand.ColumnStyles[0].Width = 43
-    $form.Icon = New-Object Drawing.Icon($iconPath)
-    $brandImage = New-Object Windows.Forms.PictureBox
-    $brandImage.Image = $form.Icon.ToBitmap()
-    $brandImage.SizeMode = 'Zoom'
-    $brandImage.Dock = 'Fill'
-    $brandImage.Margin = New-Object Windows.Forms.Padding(0,0,7,0)
-    $windowIcon = $form.Icon
-    $form.Add_Disposed({ $brandImage.Image.Dispose(); $windowIcon.Dispose() }.GetNewClosure())
-    $brand.Controls.Add($brandImage,0,0)
-    $wordmark = New-PPMenuLabel 'PearlPilot' 16 'RailText' -Bold
-    $wordmark.Dock = 'Fill'
-    $wordmark.TextAlign = 'MiddleLeft'
-    $brand.Controls.Add($wordmark,1,0)
-    $rail.Controls.Add($brand,0,0)
-    $navigationLabel = New-PPMenuLabel 'WORKSPACE' 8 'RailMuted' -Bold
-    $navigationLabel.Padding = New-Object Windows.Forms.Padding(8,0,0,0)
-    $navigationLabel.Dock = 'Fill'
-    $rail.Controls.Add($navigationLabel,0,1)
-    $runtimeLabel = New-PPMenuLabel 'WINDOWS  /  DOCKER' 8 'RailMuted' -Bold
-    $runtimeLabel.Padding = New-Object Windows.Forms.Padding(8,0,0,0)
-    $runtimeLabel.Dock = 'Fill'
-    $runtimeLabel.TextAlign = 'MiddleLeft'
-    $rail.Controls.Add($runtimeLabel,0,8)
-
-    $pageHost = New-Object Windows.Forms.Panel
-    $pageHost.Dock = 'Fill'
-    $pageHost.Margin = New-Object Windows.Forms.Padding(0)
-    $layout.Controls.Add($pageHost,1,0)
+    $toolbar=New-PPMenuGrid 3 @(40)
+    $toolbar.ColumnStyles[1].SizeType='Absolute'; $toolbar.ColumnStyles[1].Width=108
+    $toolbar.ColumnStyles[2].SizeType='Absolute'; $toolbar.ColumnStyles[2].Width=170
+    $layout.Controls.Add($toolbar,0,0)
+    $form.Icon=New-Object Drawing.Icon($iconPath)
+    $windowTitle=New-PPMenuLabel 'Mining Overview' 23 'Text' -Bold -Tight
+    $windowTitle.Dock='Fill'; $windowTitle.Margin=New-Object Windows.Forms.Padding(0)
+    $toolbar.Controls.Add($windowTitle,0,0)
+    $windowIcon=$form.Icon
+    $form.Add_Disposed({ $windowIcon.Dispose() }.GetNewClosure())
+    $pageHost=New-Object Windows.Forms.Panel
+    $pageHost.Dock='Fill'; $pageHost.Margin=New-Object Windows.Forms.Padding(0)
+    $layout.Controls.Add($pageHost,0,1)
     $window = [pscustomobject]@{
         Form=$form; Pages=@{}; Navigation=@{}; SelectedPage=''; PanelId=[guid]::NewGuid().ToString('N')
-        Statistics=$null; Backend=$null; History=$null
+        Statistics=$null; Backend=$null; History=$null; Activity=$null; Title=$windowTitle; Toolbar=$toolbar
     }
     $selectPage = ${function:Set-PPMenuPage}
-    $pageNames = if ($Setup) { 'Settings' } else { 'Statistics','Settings','Backend','Logs','History' }
-    $row = 2
+    $pageNames = if ($Setup) { 'Settings' } else { 'Statistics','History' }
+    $row = 1
     foreach ($name in $pageNames) {
         $page = New-Object Windows.Forms.Panel
         $page.Dock = 'Fill'
-        $page.Padding = New-Object Windows.Forms.Padding(24,22,24,22)
+        $page.Padding = New-Object Windows.Forms.Padding(0)
         $page.Visible = $false
         $pageHost.Controls.Add($page)
         $window.Pages[$name] = $page
-        $caption = if ($name -eq 'Statistics') { 'Overview' } else { $name }
+        $caption = if ($name -eq 'Statistics') { 'Overview' } elseif ($name -eq 'History') { 'Settings && Activity' } else { $name }
         $button = New-PPMenuButton $caption
         $button.Dock = 'Fill'
         $button.FlatAppearance.BorderSize = 0
         $button.FlatAppearance.MouseOverBackColor = $script:menuColors.RailActive
-        $button.TextAlign = 'MiddleLeft'
-        $button.Padding = New-Object Windows.Forms.Padding(9,0,0,0)
-        $button.Margin = New-Object Windows.Forms.Padding(0,0,0,5)
+        $button.TextAlign = 'MiddleCenter'
+        $button.Padding = New-Object Windows.Forms.Padding(0)
+        $button.Margin = New-Object Windows.Forms.Padding(6,2,0,2)
         $button.Add_Click({ & $selectPage $window $name }.GetNewClosure())
-        $rail.Controls.Add($button,0,$row++)
+        $toolbar.Controls.Add($button,$row++,0)
         $window.Navigation[$name] = $button
     }
-    Add-PPSettingsPage $form $window.Pages['Settings'] -Setup:$Setup
+    if ($Setup) { Add-PPSettingsPage $form $window.Pages['Settings'] -Setup }
     if (-not $Setup) {
         $window.Statistics = Add-PPStatisticsPage $window.Pages['Statistics']
-        $window.Backend = Add-PPBackendPage $window.Pages['Backend'] $window.PanelId
-        Add-PPLogsPage $window.Pages['Logs']
-        $window.History = Add-PPHistoryPage $window.Pages['History']
+        $toolbar.Controls.Remove($windowTitle); $windowTitle.Dispose()
+        $window.Title=$window.Statistics.Title
+        $window.Statistics.Heading.Controls.Remove($window.Title)
+        $window.Title.AutoSize=$false; $window.Title.Dock='Fill'; $window.Title.Margin=New-Object Windows.Forms.Padding(0)
+        $toolbar.Controls.Add($window.Title,0,0)
+        $window.Activity=Add-PPActivityPage $window.Pages['History'] $window.PanelId -Form $form
+        $window.Backend=$window.Activity.Backend
+        $window.History=$window.Statistics.TemperaturePlot
     }
     Set-PPMenuPage $window $(if ($Setup) { 'Settings' } else { $InitialTab })
     $form.ResumeLayout($true)
@@ -1250,3 +1341,5 @@ function Show-PPMenu {
     try { $form.Show() }
     catch { $form.Dispose(); $script:menuWindow = $null; throw }
 }
+
+. (Join-Path $PSScriptRoot 'Dashboard.ps1')

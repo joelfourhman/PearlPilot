@@ -40,7 +40,7 @@ if (Test-Path -LiteralPath $recoveryPath) {
 $operation=$null
 $diagnostics=$null
 $available=$null
-$nextVersionCheck=[DateTime]::UtcNow
+$releasePoller=New-PPReleasePoller (Join-Path $DataRoot 'Backend')
 $lastPublishedState=''
 $lastPublishedError=''
 $lastPublishedPolicy=''
@@ -70,6 +70,8 @@ try {
             # Release the backend lock before the tray process exits, so a quick
             # relaunch cannot race this worker's final container cleanup.
             if ($fresh -and -not $intent.ShouldMine -and $intent.Status -eq 'PearlPilot exited') { break }
+            Update-PPReleasePoller $releasePoller
+            if ($releasePoller.Available) { $available=$releasePoller.Available }
             $request=$null
             $requests=@(Get-ChildItem -LiteralPath $runtime -Filter 'request-*.json' | Sort-Object Name)
             if ($requests.Count) {
@@ -96,7 +98,8 @@ try {
                     switch ($request.Action) {
                         'Check' {
                             $available=Get-PPWildRigRelease (Join-Path $DataRoot 'Backend') -Refresh
-                            $nextVersionCheck=[DateTime]::UtcNow.AddHours(6)
+                            $releasePoller.Available=$available
+                            $releasePoller.NextCheckUtc=[DateTime]::UtcNow.AddHours(6)
                         }
                         'Diagnostics' {
                             $installed=Read-PPInstallation $DataRoot
@@ -147,11 +150,6 @@ try {
             }
             $state=Invoke-PPControllerTick $state $intent $DataRoot
             Publish-Status
-            if ($fresh -and -not $intent.ShouldMine -and [DateTime]::UtcNow -ge $nextVersionCheck) {
-                $nextVersionCheck=[DateTime]::UtcNow.AddHours(6)
-                try { $available=Get-PPWildRigRelease (Join-Path $DataRoot 'Backend') } catch { }
-                Publish-Status
-            }
         } catch {
             Set-PPRecovery $state $_.Exception.Message
             try { Publish-Status } catch { }
@@ -160,5 +158,6 @@ try {
     }
 } finally {
     try { Stop-PPControllerMiner $state $DataRoot; $state.State='STOPPED'; Publish-Status } catch { }
-    $mutex.ReleaseMutex(); $mutex.Dispose()
+    try { Stop-PPReleasePoller $releasePoller }
+    finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }

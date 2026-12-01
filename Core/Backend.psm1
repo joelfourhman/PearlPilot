@@ -1,4 +1,4 @@
-Set-StrictMode -Version 2.0
+﻿Set-StrictMode -Version 2.0
 
 function Read-PPJson {
     param([string]$Path)
@@ -206,7 +206,7 @@ function Get-PPReleaseAsset {
 }
 
 function Get-PPWildRigRelease {
-    param([string]$CacheRoot, [string]$Version='latest', [switch]$Refresh)
+    param([string]$CacheRoot, [string]$Version='latest', [switch]$Refresh, [int]$TimeoutSeconds=30)
     if ($Version -ne 'latest' -and $Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Version must be latest or an explicit stable version such as 0.51.8.' }
     [void](New-Item -ItemType Directory -Path $CacheRoot -Force)
     $path = Join-Path $CacheRoot "release-$Version.json"
@@ -215,10 +215,60 @@ function Get-PPWildRigRelease {
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $suffix = if ($Version -eq 'latest') { 'latest' } else { "tags/$Version" }
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/andru-kun/wildrig-multi/releases/$suffix" -Headers @{ 'User-Agent'='PearlPilot'; Accept='application/vnd.github+json' } -TimeoutSec 30
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/andru-kun/wildrig-multi/releases/$suffix" -Headers @{ 'User-Agent'='PearlPilot'; Accept='application/vnd.github+json' } -TimeoutSec $TimeoutSeconds
     $asset = Get-PPReleaseAsset $release
     Write-PPJson $path $release
     $asset
+}
+
+function Test-PPUpdateAvailable {
+    param($Snapshot, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    if (-not (Test-PPFreshTimestamp (Get-PPOption $Snapshot 'UpdatedUtc') -NowUtc $NowUtc)) { return $false }
+    $available=Get-PPOption $Snapshot 'Available'
+    $installed=Get-PPOption $Snapshot 'Installed'
+    $newVersion=$null; $oldVersion=$null
+    if (-not [version]::TryParse([string](Get-PPOption $available 'Version'),[ref]$newVersion)) { return $false }
+    if (-not $installed) { return $true }
+    [version]::TryParse([string](Get-PPOption $installed 'Version'),[ref]$oldVersion) -and $newVersion -gt $oldVersion
+}
+
+function New-PPReleasePoller {
+    param([string]$CacheRoot)
+    [pscustomobject]@{ CacheRoot=$CacheRoot; ModulePath=(Join-Path $PSScriptRoot 'Backend.psm1');
+        Pipeline=$null; Pending=$null; Available=$null; NextCheckUtc=[DateTime]::MinValue }
+}
+
+function Update-PPReleasePoller {
+    param($Poller, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    if ($Poller.Pending -and $Poller.Pending.IsCompleted) {
+        try {
+            $result=@($Poller.Pipeline.EndInvoke($Poller.Pending))
+            if ($Poller.Pipeline.HadErrors -or -not $result.Count) { throw 'Release check failed.' }
+            $Poller.Available=$result[-1]
+            $Poller.NextCheckUtc=$NowUtc.AddHours(6)
+        } catch { $Poller.NextCheckUtc=$NowUtc.AddMinutes(15) }
+        finally { $Poller.Pipeline.Dispose(); $Poller.Pipeline=$null; $Poller.Pending=$null }
+    }
+    if (-not $Poller.Pending -and $NowUtc -ge $Poller.NextCheckUtc) {
+        $Poller.Pipeline=[PowerShell]::Create()
+        [void]$Poller.Pipeline.AddScript({
+            param($ModulePath,$CacheRoot)
+            $ErrorActionPreference='Stop'
+            Import-Module $ModulePath -Force
+            Get-PPWildRigRelease $CacheRoot -TimeoutSeconds 10
+        }.ToString()).AddArgument($Poller.ModulePath).AddArgument($Poller.CacheRoot)
+        $Poller.NextCheckUtc=$NowUtc.AddMinutes(15)
+        try { $Poller.Pending=$Poller.Pipeline.BeginInvoke() }
+        catch { $Poller.Pipeline.Dispose(); $Poller.Pipeline=$null }
+    }
+}
+
+function Stop-PPReleasePoller {
+    param($Poller)
+    if ($Poller -and $Poller.Pipeline) {
+        try { $Poller.Pipeline.Stop() }
+        finally { $Poller.Pipeline.Dispose(); $Poller.Pipeline=$null; $Poller.Pending=$null }
+    }
 }
 
 function Test-PPAutomaticUpdateDue {

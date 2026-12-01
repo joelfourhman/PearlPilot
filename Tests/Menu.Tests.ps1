@@ -9,6 +9,8 @@ public static class PPMenuTestNative {
     public static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    [DllImport("shell32.dll")]
+    public static extern int GetCurrentProcessExplicitAppUserModelID(out IntPtr appId);
 }
 '@
 
@@ -20,6 +22,28 @@ function Get-TestMenuControls {
     }
 }
 
+Test-Case 'PearlPilot does not send Windows notification balloons or toasts' {
+    $paths=@((Join-Path $root 'PearlPilot.ps1'))+@(Get-ChildItem (Join-Path $root 'Core') -File | Where-Object { $_.Extension -in @('.ps1','.psm1') } | ForEach-Object { $_.FullName })
+    foreach ($path in $paths) {
+        $source=[IO.File]::ReadAllText($path)
+        Assert-False ($source -match 'ShowBalloonTip|ToastNotificationManager|New-BurntToastNotification') "Windows notification API found in $path."
+    }
+}
+
+Test-Case 'PearlPilot has its own stable native taskbar identity' {
+    foreach ($attempt in @(1,2)) {
+        Initialize-PPTaskbarIdentity
+        $pointer=[IntPtr]::Zero
+        try {
+            $result=[PPMenuTestNative]::GetCurrentProcessExplicitAppUserModelID([ref]$pointer)
+            Assert-True ($result -eq 0)
+            Assert-True ([Runtime.InteropServices.Marshal]::PtrToStringUni($pointer) -eq 'PearlPilot.Desktop')
+        } finally {
+            if ($pointer -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::FreeCoTaskMem($pointer) }
+        }
+    }
+}
+
 Test-Case 'Durations retain total hours and unavailable placeholders' {
     foreach ($example in @(@(0,'00:00:00'),@(65,'00:01:05'),@(3725,'01:02:05'),@(90000,'25:00:00'),@(360000,'100:00:00'),@(65.9,'00:01:05'))) {
         Assert-True ((Format-PPDuration $example[0]) -eq $example[1])
@@ -27,12 +51,13 @@ Test-Case 'Durations retain total hours and unavailable placeholders' {
     Assert-True ((Format-PPDuration $null) -eq '—')
 }
 
-Test-Case 'Detail panels scroll only on overflow and resize with their page' {
+Test-Case 'Overview readouts never scroll while diagnostic output scrolls on overflow' {
     $dataRoot = Initialize-PPDataRoot (Join-Path $testRoot ('.test-output\layout-'+[guid]::NewGuid().ToString('N')))
     function Publish-PPIntent { throw 'UI tests must not send mining intents.' }
     function Show-PPTrayError { param($Action,$Exception) throw $Exception }
     $form = New-Object Windows.Forms.Form
     $form.ClientSize = New-Object Drawing.Size(748,616)
+    $form.BackColor = $script:menuColors.Canvas
     $form.ShowInTaskbar = $false
     $form.StartPosition = 'Manual'
     $form.Location = New-Object Drawing.Point(-20000,-20000)
@@ -43,8 +68,13 @@ Test-Case 'Detail panels scroll only on overflow and resize with their page' {
         $telemetry = [pscustomobject]@{ MinerUptimeSeconds=65; ContainerUptimeSeconds=90000; RecentErrors=@() }
         $snapshot = [pscustomobject]@{ State='STOPPED'; Telemetry=$telemetry; Installed=$null; Available=$null; Error=$null; UpdatedUtc=[DateTime]::UtcNow.ToString('o') }
         Update-PPStatisticsPage $stats $snapshot $null 'Stopped' ''
-        Assert-True ($stats.Session.MinerUptimeSeconds.Text -eq '00:01:05')
-        Assert-True ($stats.Session.ContainerUptimeSeconds.Text -eq '25:00:00')
+        Assert-True ($stats.Session.Count -eq 1) 'Only the pool connection belongs in the overview session readout.'
+        Assert-True ($stats.SessionNotes.Text -eq '') 'Healthy sessions must not show technical details.'
+        $snapshot.Error='Controller test error'
+        Update-PPStatisticsPage $stats $snapshot $null 'Stopped manually' ''
+        Assert-True ($stats.SessionNotes.Text -match 'Controller test error') 'Errors must remain visible.'
+        Assert-True ($stats.Status.Text -eq 'Stopped manually') 'Show one clear status line.'
+        $snapshot.Error=$null
         Assert-True ($telemetry.ContainerUptimeSeconds -eq 90000)
         $heat = New-PPThermalState
         $heat.Warning = 'NearLimit'; $heat.Cutoffs=2; $heat.Restarts=1
@@ -54,8 +84,7 @@ Test-Case 'Detail panels scroll only on overflow and resize with their page' {
         Assert-True ($stats.Temperature.Hint.Text -match 'Heat warning.*82')
         Assert-True ($stats.Temperature.Value.ForeColor -eq $script:menuColors.Warning)
         Assert-True ($stats.GpuNotes.Text -match 'heat stops 2.*restarts 1')
-        Assert-True ($stats.GpuNotes.Text -match 'Peak temperature.*84')
-        Assert-True ($stats.GpuNotes.Text -match 'Cooling time: 00:02:00' -and $stats.GpuNotes.Text -match 'Average cooldown: 00:01:00')
+        Assert-True ($stats.GpuNotes.Text -notmatch 'Peak temperature|Cooling time|Average cooldown')
         $heat.Warning = 'Cooling'
         Update-PPStatisticsPage $stats $snapshot $gpu 'Cooling down' '' -ThermalState $heat -TemperatureLimitC 82
         Assert-True ($stats.Temperature.Hint.Text -match 'Cooling.*72')
@@ -68,35 +97,85 @@ Test-Case 'Detail panels scroll only on overflow and resize with their page' {
         $gpu.UpdatedUtc=$now.ToString('o')
         $gpu.Gpus=@([pscustomobject]@{ Name='Test GPU'; Utilization=90; PowerWatts=250 })
         Update-PPStatisticsPage $stats $snapshot $gpu 'Mining' '' -ThermalState $heat -NowUtc $now
-        Assert-True ($stats.GpuPower.Text -match '250 W.*1.60 TH/W')
-        Assert-True ($stats.Freshness.Text -match 'GPU: Updated 0s ago.*Miner: Updated 0s ago')
+        Assert-True ($stats.GpuPower.Text -eq '90% utilization · 250 W')
+        Assert-True ($stats.Title.Text -eq 'Mining Overview')
+        Assert-True ($stats.GpuStatus.Text -eq 'GPU: Ready' -and $stats.MinerStatus.Text -eq 'Miner: Mining')
+        Assert-True ($stats.GpuStatus.ForeColor -eq $script:menuColors.Accent)
+        Update-PPStatisticsPage $stats $snapshot $gpu 'Mining' '' -ThermalState $heat -NowUtc $now.AddSeconds(3)
+        Assert-True ($stats.GpuStatus.Text -eq 'GPU: Ready' -and $stats.MinerStatus.Text -eq 'Miner: Mining') 'Healthy status must not tick with telemetry age.'
+        $snapshot.State='STOPPED'; $snapshot.Installed=[pscustomobject]@{ Version='test' }
+        Update-PPStatisticsPage $stats $snapshot $gpu 'Stopped manually' '' -ThermalState $heat -NowUtc $now
+        Assert-True ($stats.MinerStatus.Text -eq 'Miner: Ready' -and $stats.MinerStatus.ForeColor -eq $script:menuColors.Accent)
+        Assert-False $stats.Update.Visible
+        $snapshot.Installed.Version='0.52.3'
+        $snapshot | Add-Member NoteProperty Available ([pscustomobject]@{ Version='0.52.4' }) -Force
+        Update-PPStatisticsPage $stats $snapshot $gpu 'Stopped manually' '' -ThermalState $heat -NowUtc $now
+        Assert-True $stats.Update.Visible 'A newer available version should reveal the overview update action.'
+        $snapshot.Available.Version='0.52.3'
+        Update-PPStatisticsPage $stats $snapshot $gpu 'Stopped manually' '' -ThermalState $heat -NowUtc $now
+        Assert-False $stats.Update.Visible 'Up-to-date installations should not show an update button.'
+        $header=$stats.Title.Parent
+        $bitmap=New-Object Drawing.Bitmap($header.Width,$header.Height)
+        try {
+            $header.DrawToBitmap($bitmap,$header.ClientRectangle)
+            $bitmap.Save((Join-Path $testRoot '.test-output\overview-header.png'))
+        } finally { $bitmap.Dispose() }
+        $snapshot.State='ERROR'
+        Update-PPStatisticsPage $stats $snapshot $gpu 'Error' '' -ThermalState $heat -NowUtc $now
+        Assert-True ($stats.MinerStatus.Text -eq 'Miner: Needs attention' -and $stats.MinerStatus.ForeColor -eq $script:menuColors.Warning)
+        $snapshot.State='STOPPED'; $gpu.Available=$false
+        Update-PPStatisticsPage $stats $snapshot $gpu 'Stopped' '' -ThermalState $heat -NowUtc $now
+        Assert-True ($stats.GpuStatus.Text -eq 'GPU: Unavailable')
+        $gpu.Available=$true
         Update-PPStatisticsPage $stats $snapshot $gpu 'Mining' '' -ThermalState $heat -NowUtc $now.AddSeconds(16)
-        Assert-True ($stats.Freshness.Text -match 'Stale.*16')
+        Assert-True ($stats.GpuStatus.Text -eq 'GPU: Stale' -and $stats.MinerStatus.Text -eq 'Miner: Stale')
         Assert-True ($stats.Temperature.Value.Text -eq '—' -and $stats.Hashrate.Value.Text -eq '—')
         Assert-True ($stats.GpuPower.Text -notmatch 'TH/W')
-        foreach ($control in @($stats.SessionNotes,$stats.GpuNotes)) {
-            $control.Text = 'Fits in the panel.'
-            [Windows.Forms.Application]::DoEvents()
-            Assert-False (([PPMenuTestNative]::GetWindowLong($control.Handle,-16) -band 0x200000) -ne 0) 'Unnecessary vertical scrollbar.'
-            $control.Text = (@('Overflow content') * 200) -join "`r`n"
-            [Windows.Forms.Application]::DoEvents()
-            Assert-True (([PPMenuTestNative]::GetWindowLong($control.Handle,-16) -band 0x200000) -ne 0) 'Overflow must scroll.'
-            $control.SelectionStart = $control.TextLength
-            Set-PPMenuText $control ((@('Overflow content') * 200) -join "`r`n")
-            Assert-True ($control.SelectionStart -eq $control.TextLength) 'Unchanged telemetry must preserve the scroll selection.'
+        # Give the two read-only information controls a standalone visible host
+        # for their overflow/resizing checks, independently of dashboard geometry.
+        $dashboardRoot=$stats.Body
+        foreach ($readout in @($stats.SessionReadout,$stats.GpuReadout)) {
+            $readout.Host.Parent.Controls.Remove($readout.Host)
         }
-        $oldWidth = $stats.GpuNotes.Width
-        $oldHeight = $stats.GpuNotes.Height
+        $dashboardForm=$form
+        $form=New-Object Windows.Forms.Form
+        $form.ClientSize=New-Object Drawing.Size(748,616)
+        $form.ShowInTaskbar=$false; $form.StartPosition='Manual'
+        $form.Location=New-Object Drawing.Point(-20000,-20000)
+        $notesHost=New-PPMenuGrid 2 @(0)
+        $column=0
+        foreach ($readout in @($stats.SessionReadout,$stats.GpuReadout)) {
+            $notesHost.SetCellPosition($readout.Host,(New-Object Windows.Forms.TableLayoutPanelCellPosition($column,0)))
+            $notesHost.Controls.Add($readout.Host)
+            $column++
+        }
+        $form.Controls.Add($notesHost)
+        $form.Show()
+        $dashboardForm.Dispose()
+        [Windows.Forms.Application]::DoEvents()
+        foreach ($readout in @($stats.SessionReadout,$stats.GpuReadout)) {
+            $readout.Text.Text = 'Fits in the panel.'
+            [Windows.Forms.Application]::DoEvents()
+            Assert-False $readout.Host.VerticalScroll.Visible 'Fitting information must not scroll.'
+            $readout.Text.Text = (@('Overflow content') * 200) -join "`r`n"
+            [Windows.Forms.Application]::DoEvents()
+            Assert-False $readout.Host.VerticalScroll.Visible 'Overview readouts must never create scrollbars.'
+            Assert-False $readout.Host.HorizontalScroll.Visible
+            Assert-True ($readout.Text.AutoEllipsis -and $readout.Text.Bounds -eq $readout.Host.ClientRectangle) 'Long messages must stay within the readout bounds.'
+        }
+        $oldWidth = $stats.GpuReadout.Host.Width
+        $oldHeight = $stats.GpuReadout.Host.Height
         $form.ClientSize = New-Object Drawing.Size(950,800)
         [Windows.Forms.Application]::DoEvents()
-        Assert-True ($stats.GpuNotes.Width -gt $oldWidth -and $stats.GpuNotes.Height -gt $oldHeight)
-        foreach ($control in @($stats.SessionNotes,$stats.GpuNotes)) {
-            $control.Text = ''
+        Assert-True ($stats.GpuReadout.Host.Width -gt $oldWidth -and $stats.GpuReadout.Host.Height -gt $oldHeight)
+        foreach ($readout in @($stats.SessionReadout,$stats.GpuReadout)) {
+            $readout.Text.Text = ''
             [Windows.Forms.Application]::DoEvents()
-            Assert-False (([PPMenuTestNative]::GetWindowLong($control.Handle,-16) -band 0x200000) -ne 0)
+            Assert-False $readout.Host.VerticalScroll.Visible
         }
         $form.Controls.Clear()
-        $stats.SessionNotes.Parent.Parent.Parent.Dispose()
+        $notesHost.Dispose()
+        $dashboardRoot.Dispose()
         $backend = Add-PPBackendPage $form 'test-panel'
         $form.PerformLayout()
         [Windows.Forms.Application]::DoEvents()
@@ -276,6 +355,11 @@ Test-Case 'Temperature chart renders thresholds, gaps, and thermal markers at mi
         Assert-True ($page.Chart.Series['Heat stops'].Points.Count -eq 1 -and $page.Chart.Series['Heat restarts'].Points.Count -eq 1)
         Assert-True ($page.Chart.Series['Cutoff'].LegendText -match '82' -and $page.Chart.Series['Resume'].LegendText -match '72')
         Assert-True (@($page.Chart.Series['Temperature'].Points | Where-Object { $_.IsEmpty }).Count -gt 0)
+        $point=$page.Chart.Series['Temperature'].Points[0]
+        $readyText=$page.Freshness.Text
+        Update-PPHistoryPage $page $history $gpu 82 $now.AddSeconds(1) -ThermalState $heat
+        Assert-True ([object]::ReferenceEquals($point,$page.Chart.Series['Temperature'].Points[0])) 'Unchanged samples must not rebuild the chart every second.'
+        Assert-True ($page.Freshness.Text -eq $readyText -and $readyText -match 'Ready') 'GPU readiness should not tick with sample age.'
         $before=$page.Chart.Width
         foreach ($size in @((New-Object Drawing.Size(588,482)),(New-Object Drawing.Size(900,700)))) {
             $form.ClientSize=$size
@@ -328,4 +412,42 @@ Test-Case 'Tray mini-dashboard renders fresh metrics and hides stale or partial 
         Update-PPTrayDashboard $tray $backend $gpu $heat $now
         Assert-True ($tray.Metrics.Power.Text -eq '0 W' -and $tray.Metrics.Efficiency.Text -eq '—')
     } finally { $tray.Menu.Dispose(); $icon.Dispose() }
+}
+
+Test-Case 'History and Logs use an explicit section switch with balanced maintenance actions' {
+    $dataRoot=Initialize-PPDataRoot (Join-Path $testRoot ('.test-output\activity-'+[guid]::NewGuid().ToString('N')))
+    function Publish-PPIntent { throw 'UI tests must not send mining intents.' }
+    function Show-PPTrayError { param($Action,$Exception) throw $Exception }
+    $form=New-Object Windows.Forms.Form
+    $form.ClientSize=New-Object Drawing.Size(748,616)
+    $form.BackColor=$script:menuColors.Canvas
+    $form.ShowInTaskbar=$false; $form.StartPosition='Manual'
+    $form.Location=New-Object Drawing.Point(-20000,-20000)
+    try {
+        $activity=Add-PPActivityPage $form 'test-panel'
+        $form.Show(); [Windows.Forms.Application]::DoEvents()
+        Assert-True ($activity.Section -eq 'Logs' -and $activity.Panels.Logs.Visible)
+        Assert-False $activity.Panels.Tools.Visible
+        $activity.Buttons.Logs.PerformClick()
+        Assert-True $activity.Panels.Logs.Visible
+        $activity.Buttons.Tools.PerformClick()
+        Assert-True ($activity.Panels.Tools.Visible -and -not $activity.Panels.Logs.Visible)
+        $buttons=@(Get-TestMenuControls $activity.Panels.Tools | Where-Object { $_ -is [Windows.Forms.Button] })
+        Assert-True ($buttons.Count -eq 4)
+        Assert-True (@($buttons | Select-Object -ExpandProperty Top -Unique).Count -eq 1) 'Maintenance actions must occupy one balanced row.'
+        Assert-False (@($buttons | Where-Object { $_.Text -in @('Update','Check for updates') }).Count -gt 0)
+        foreach ($section in @('Logs','Tools')) {
+            Set-PPActivitySection $activity $section
+            [Windows.Forms.Application]::DoEvents()
+            $bitmap=New-Object Drawing.Bitmap($form.ClientSize.Width,$form.ClientSize.Height)
+            try {
+                $form.Controls[0].DrawToBitmap($bitmap,$form.ClientRectangle)
+                $bitmap.Save((Join-Path $testRoot ('.test-output\activity-'+$section+'.png')))
+            } finally { $bitmap.Dispose() }
+        }
+    } finally {
+        $form.Dispose()
+        $absolute=[IO.Path]::GetFullPath($dataRoot)
+        if ($absolute.StartsWith([IO.Path]::GetFullPath((Join-Path $testRoot '.test-output'))+[IO.Path]::DirectorySeparatorChar)) { Remove-Item -LiteralPath $absolute -Recurse -Force }
+    }
 }

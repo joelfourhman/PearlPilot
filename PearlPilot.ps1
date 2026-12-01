@@ -5,6 +5,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $appRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Import-Module (Join-Path $appRoot 'Core\PearlPilot.psm1') -Force
+try { Initialize-PPTaskbarIdentity } catch { } # Branding failure must not prevent safe supervision.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $appRoot 'Core\Menu.ps1')
@@ -22,6 +23,7 @@ $script:thermalSafe = $true
 $script:thermalState = New-PPThermalState
 $script:gpuPoller = New-PPGpuPoller
 $script:temperatureHistory = New-PPTemperatureHistory
+$script:miningHistory = New-PPMiningHistory
 $script:lastReconcileUtc = [DateTime]::UtcNow
 $script:manualMining = [bool]$MineNow
 $script:miningRequested = $false
@@ -30,8 +32,6 @@ $script:requestedMenuTab = ''
 $script:suspended = $false
 $script:backendWorker = $null
 $script:backendStatus = $null
-$script:lastNotifiedVersion = ''
-$script:notificationTab = 'Backend'
 $script:lastIntentUtc = [DateTime]::MinValue
 $script:lastLoopUtc = [DateTime]::UtcNow
 $script:userStopped = [bool]$configuration.UserStopped
@@ -119,6 +119,15 @@ function Set-PPSessionState {
     Write-PPLog "Session is $State ($Reason)."
 }
 
+function Request-PPUpdate {
+    try {
+        if (-not (Test-PPUpdateAvailable $script:backendStatus) -or $script:backendStatus.Operation) { return }
+        Set-PPMenuPage $script:menuWindow 'Backend'
+        Publish-PPIntent -Status 'Backend panel open'
+        Send-PPBackendRequest $dataRoot 'Install' -PanelId $script:menuWindow.PanelId
+    } catch { Show-PPTrayError -Action 'Updating WildRig' -Exception $_.Exception }
+}
+
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -replace '[^A-Za-z0-9]', '-'
 $created = $false
 $mutex = New-Object Threading.Mutex($true, "Local\PearlPilot-$sid", [ref]$created)
@@ -183,7 +192,6 @@ $exitItem.Add_Click({ $script:exitRequested = $true })
 
 $notify.ContextMenuStrip = $menu
 $notify.Add_DoubleClick({ $menuItem.PerformClick() })
-$notify.Add_BalloonTipClicked({ $script:requestedMenuTab = $script:notificationTab })
 
 try {
     Register-ObjectEvent `
@@ -248,6 +256,7 @@ try {
         $script:gpuSnapshot = $gpuPoller.Snapshot
         $script:telemetryAvailable = (Get-PPOption $gpuSnapshot 'Available' $false) -and (Get-PPTelemetryFreshness $gpuSnapshot $now).Fresh
         $script:temperatureC = if ($telemetryAvailable) { Get-PPOption $gpuSnapshot 'TemperatureC' } else { $null }
+        Update-PPMiningHistory $miningHistory $script:backendStatus ($configuration.PoolUrl+'|'+$configuration.Wallet) $now
 
         $previousWarning = $thermalState.Warning
         $previousCutoffs = $thermalState.Cutoffs
@@ -263,8 +272,6 @@ try {
                 'GPU at {0} °C. Mining is blocked by heat protection until {1} °C or below.' -f $temperatureC,([int]$configuration.TemperatureLimitC - 10)
             } else { 'GPU at {0} °C, near the {1} °C mining cutoff.' -f $temperatureC,$configuration.TemperatureLimitC }
             Write-PPLog $heatMessage
-            $script:notificationTab = 'Statistics'
-            $notify.ShowBalloonTip(5000,'GPU heat warning',$heatMessage,[Windows.Forms.ToolTipIcon]::Warning)
         }
         if ($thermalState.Restarts -gt $previousRestarts) {
             Write-PPLog ('Mining resumed after cooling. This run: {0} heat stops, {1} heat restarts.' -f $thermalState.Cutoffs,$thermalState.Restarts)
@@ -286,8 +293,10 @@ try {
             -Suspended $suspended
 
         if ($script:userStopped) { $decision=[pscustomobject]@{ ShouldMine=$false; Status='Stopped manually' } }
-        if ($menuTab -eq 'Settings') { $decision=[pscustomobject]@{ ShouldMine=$false; Status='Settings open' } }
-        if ($menuTab -eq 'Backend') { $decision=[pscustomobject]@{ ShouldMine=$false; Status='Backend panel open' } }
+        $menuPause=Get-PPMenuPolicyPause $script:menuWindow
+        if ($menuPause) { $decision=[pscustomobject]@{ ShouldMine=$false; Status=$menuPause } }
+        $maintenanceOpen=$menuTab -eq 'History' -and $script:menuWindow.Activity.Section -eq 'Tools'
+        if ($maintenanceOpen) { $decision=[pscustomobject]@{ ShouldMine=$false; Status='Backend panel open' } }
         $workerExited=$script:backendWorker.HasExited
         if ($workerExited) {
             $decision=[pscustomobject]@{ ShouldMine=$false; Status='ERROR: Mining controller exited; restart PearlPilot' }
@@ -298,21 +307,11 @@ try {
             $script:lastIntentUtc=$now
             $lastMenuTab=$menuTab
             try { $script:backendStatus=Read-PPJson $backendStatusPath } catch { }
-            if ($menuTab -eq 'Backend') {
+            if ($maintenanceOpen) {
                 if ($workerExited) { Update-PPBackendPage $script:menuWindow.Backend $null $decision.Status }
                 else { Update-PPBackendPage $script:menuWindow.Backend $script:backendStatus 'Waiting for the mining controller.' }
             }
-            if ($script:backendStatus -and $script:backendStatus.Installed -and $script:backendStatus.Available) {
-                $release=$script:backendStatus.Available
-                $newVersion=$release.Version
-                if ([version]$newVersion -gt [version]$script:backendStatus.Installed.Version -and $newVersion -ne $script:lastNotifiedVersion) {
-                    $title='WildRig update available'
-                    $message="WildRig $newVersion is available. Click here, then choose Update."
-                    $script:notificationTab = 'Backend'
-                    $notify.ShowBalloonTip(5000,$title,$message,[Windows.Forms.ToolTipIcon]::Info)
-                    $script:lastNotifiedVersion=$newVersion
-                }
-            }
+
         }
         $displaySnapshot=Get-PPBackendDisplaySnapshot $script:backendStatus $script:miningRequested $workerExited
         $status = Get-PPTrayStatus $displaySnapshot $decision.Status $temperatureC $workerExited
@@ -333,9 +332,8 @@ try {
             $unavailable = if ($workerExited) { $decision.Status } else { 'Waiting for the mining controller' }
             Update-PPStatisticsPage $script:menuWindow.Statistics $displaySnapshot $script:gpuSnapshot $decision.Status $unavailable `
                 -ThermalState $thermalState -TemperatureLimitC ([int]$configuration.TemperatureLimitC) -ReadingSnapshot $script:backendStatus
-        }
-        if ($menuTab -eq 'History') {
             Update-PPHistoryPage $script:menuWindow.History $temperatureHistory $gpuSnapshot ([int]$configuration.TemperatureLimitC) $now -ThermalState $thermalState
+            Update-PPMiningChart $script:menuWindow.Statistics.MiningPlot $miningHistory $now
         }
         $tip = 'PearlPilot · ' + $status.Title
         $notify.Text = $tip.Substring(0, [Math]::Min(63, $tip.Length))

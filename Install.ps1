@@ -14,7 +14,7 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
 $appRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 foreach ($relative in @(
     'PearlPilot.ps1', 'RunPearlPilot.vbs', 'Assets\PearlPilot.ico',
-    'Core\PearlPilot.psm1', 'Core\Menu.ps1', 'Core\Backend.psm1', 'Core\BackendWorker.ps1',
+    'Core\PearlPilot.psm1', 'Core\Menu.ps1', 'Core\Dashboard.ps1', 'Core\Backend.psm1', 'Core\BackendWorker.ps1',
     'Core\Docker\Dockerfile', 'Core\Docker\cuda-probe.c', 'Core\Docker\supervisor.sh'
 )) {
     $requiredPath = Join-Path $appRoot $relative
