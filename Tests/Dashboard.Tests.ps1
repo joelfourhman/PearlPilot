@@ -161,7 +161,7 @@ Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings
         Assert-True ($changes.Count -eq 0) 'The footer must not be assigned two different values per refresh.'
         Assert-True ($stats.TemperaturePlot.Freshness.Text -notmatch 'GPU') 'The redundant GPU footer label should be removed.'
         Assert-True ($window.Form.ClientSize.Height -le 600) 'Overview should open at a compact height.'
-        $previousChartHeight=0
+        $previousChartHeight=0;$previousPageHeight=0
         foreach ($size in @((New-Object Drawing.Size(940,600)),(New-Object Drawing.Size(940,700)),(New-Object Drawing.Size(1180,800)),(New-Object Drawing.Size(1800,1100)))) {
             $window.Form.ClientSize=$size
             [Windows.Forms.Application]::DoEvents()
@@ -173,8 +173,12 @@ Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings
             Assert-True ($stats.TemperaturePlot.Chart.ChartAreas[0].InnerPlotPosition.ToString() -eq $stats.MiningPlot.Chart.ChartAreas[0].InnerPlotPosition.ToString()) 'Plot areas must use the same geometry.'
             Assert-True ($stats.TemperaturePlot.Chart.Height -gt 120 -and $stats.MiningPlot.Chart.Height -gt 120)
             Assert-True ($stats.Body.Bottom -eq $window.Pages.Statistics.ClientSize.Height) 'Overview must fill the available page without unused space below.'
-            Assert-True ($stats.TemperaturePlot.Chart.Height -gt $previousChartHeight) 'Charts should use the extra height when the window grows.'
-            $previousChartHeight=$stats.TemperaturePlot.Chart.Height
+            # Hosted desktops can clamp requested sizes to native tracking limits.
+            # Compare actual page growth, not an unaccepted requested window height.
+            if ($window.Pages.Statistics.ClientSize.Height -gt $previousPageHeight) {
+                Assert-True ($stats.TemperaturePlot.Chart.Height -gt $previousChartHeight) 'Charts should use the extra height when the actual page grows.'
+            }
+            $previousChartHeight=$stats.TemperaturePlot.Chart.Height;$previousPageHeight=$window.Pages.Statistics.ClientSize.Height
             $stats.SessionNotes.Text=(@('Long diagnostic message')*100) -join "`r`n"
             $stats.GpuNotes.Text=(@('Long heat warning')*100) -join "`r`n"
             [Windows.Forms.Application]::DoEvents()
@@ -185,7 +189,7 @@ Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings
             Assert-False $stats.GpuReadout.Host.VerticalScroll.Visible 'Standard GPU information must fit inline.'
             Assert-False $stats.SessionReadout.Host.VerticalScroll.Visible 'Standard session information must fit inline.'
             Assert-True ($stats.GpuNotes.Text -eq '') 'Normal performance must not show thermal diagnostics.'
-            $bitmap=New-Object Drawing.Bitmap($size.Width,$size.Height)
+            $bitmap=New-Object Drawing.Bitmap($window.Form.ClientSize.Width,$window.Form.ClientSize.Height)
             try {
                 $window.Form.Controls[0].DrawToBitmap($bitmap,$window.Form.ClientRectangle)
                 $bitmap.Save((Join-Path $testRoot ('.test-output\dashboard-'+$size.Width+'.png')))
