@@ -228,5 +228,6 @@ Write-Host ''
 . (Join-Path $testRoot 'Telemetry.Tests.ps1')
 . (Join-Path $testRoot 'Dashboard.Tests.ps1')
 . (Join-Path $testRoot 'Power.Tests.ps1')
+. (Join-Path $testRoot 'PowerTune.Tests.ps1')
 Write-Host "Result: $passed passed, $failed failed"
 if ($failed -gt 0) { exit 1 }

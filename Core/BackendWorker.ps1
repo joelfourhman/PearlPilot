@@ -67,7 +67,9 @@ try {
             if (-not $powerStartupReady) {
                 # Recover before requests, backoff, or accepting mining intent.
                 if (Test-Path -LiteralPath (Join-Path $DataRoot 'Runtime\gpu-power-recovery.json')) {Write-PPPowerEvent $DataRoot 'GPU power crash recovery: stopping inherited miner and restoring original limits.'}
-                try {Stop-PPControllerMiner $state $DataRoot} finally {Restore-PPMiningPower $DataRoot -Recovery}
+                try {Stop-PPControllerMiner $state $DataRoot} finally {
+                    try {Restore-PPMiningPower $DataRoot -Recovery} finally {Repair-PPInterruptedPowerTune $DataRoot}
+                }
                 $powerStartupReady=$true
             }
             if (-not (Test-Path -LiteralPath $intentPath)) { Start-Sleep -Milliseconds 200; continue }
@@ -135,21 +137,30 @@ try {
                             Set-PPActiveInstallation $DataRoot $previous -Rollback
                         }
                         'Retry' { }
-                        'Benchmark' {
+                        'CancelTune' { }
+                        {$_ -in @('Benchmark','Tune')} {
                             $benchmarkPanelId=$intent.PanelId
+                            $benchmarkStartedUtc=[DateTime]::UtcNow
+                            $benchmarkConfiguration=Get-PPMiningPowerSignature $intent.Configuration
+                            $benchmarkFunction=if ($request.Action -eq 'Tune') {'Invoke-PPPowerTune'} else {'Invoke-PPBenchmark'}
                             $installed=Read-PPInstallation $DataRoot
                             if (-not $installed) {throw 'Install a validated backend before benchmarking.'}
-                            [void](Invoke-PPBenchmark $DataRoot $intent.Configuration $installed -Authorized -Cancelled {
+                            [void](& $benchmarkFunction $DataRoot $intent.Configuration $installed -Authorized -Cancelled {
                                 if (-not (Test-PPOwnedProcess -ProcessId $ParentId -StartedUtc ([DateTime]::Parse($ParentStartedUtc)))) {return $true}
+                                if (Test-PPPowerTuneCancelRequest $DataRoot $benchmarkPanelId $benchmarkStartedUtc) {return $true}
                                 $current=Read-PPJson $intentPath
                                 (($current.Status -ne 'Backend panel open') -or $current.ShouldMine -or
-                                    (Get-PPOption $current 'PanelId') -cne $benchmarkPanelId -or -not (Test-PPFreshTimestamp $current.UpdatedUtc))
+                                    (Get-PPOption $current 'PanelId') -cne $benchmarkPanelId -or
+                                    (Get-PPMiningPowerSignature $current.Configuration) -ne $benchmarkConfiguration -or -not (Test-PPFreshTimestamp $current.UpdatedUtc))
                             } -Progress {param($Sample) $state.LastTelemetry=$Sample; Publish-Status})
                         }
                         default { throw 'Unknown backend operation.' }
                     }
                     $state.Failures=0; $state.NextAttemptUtc=[DateTime]::MinValue; $state.State='STOPPED'
-                } catch { $state.LastError=$_.Exception.Message; $state.State='ERROR' }
+                } catch {
+                    if ($_.Exception.Message -like 'Benchmark cancelled*') {$state.LastError='';$state.State='STOPPED'}
+                    else {$state.LastError=$_.Exception.Message;$state.State='ERROR'}
+                }
                 $operation=$null
                 Publish-Status
                 # Never act on pre-operation policy/configuration after a long build.

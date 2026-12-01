@@ -162,3 +162,121 @@ function Test-PPPowerPermissionRequired {
     param([string]$Message)
     $Message -match 'GPU_POWER_PERMISSION_REQUIRED|(?is)power.*(Insufficient Permissions|permission denied|NVML error 4)'
 }
+function Get-PPPowerTunePlan {
+    param($Configuration)
+    $devices=@(Get-PPPowerDevices $Configuration.GpuList)
+    if (-not $devices.Count -or @($devices | Where-Object {-not $_.Supported}).Count) {throw 'Power tuning requires supported power limits on every selected NVIDIA GPU.'}
+    $lower=[Math]::Ceiling(($devices | Measure-Object MinimumWatts -Maximum).Maximum)
+    $upper=[Math]::Floor(($devices | ForEach-Object {[Math]::Min($_.CurrentWatts,$_.MaximumWatts)} | Measure-Object -Minimum).Minimum)
+    if ($upper -le $lower) {throw 'Selected GPUs have no shared adjustable power range below their original limits.'}
+    $watts=@(0..4 | ForEach-Object {[Math]::Round($lower+($upper-$lower)*$_/4)})
+    $configured=Get-PPConfiguredMiningWatts $Configuration
+    if ($null -ne $configured -and $configured -ge $lower -and $configured -le $upper) {$watts += $configured}
+    [pscustomobject]@{Devices=$devices;Watts=@($watts | Sort-Object -Unique);MinimumWatts=$lower;MaximumWatts=$upper}
+}
+function Get-PPPowerTuneContext {
+    param($Configuration,$Installation,$Devices)
+    $context=[pscustomobject]@{Image=$Installation.Image;GpuList=$Configuration.GpuList;Kernel=$Configuration.PearlHashKernel;
+        Intensity=$Configuration.GpuIntensity;Cutoff=$Configuration.TemperatureLimitC;Devices=@($Devices | ForEach-Object {$_.Uuid} | Sort-Object)}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($context | ConvertTo-Json -Depth 5 -Compress)))).Replace('-','').ToLowerInvariant()} finally {$sha.Dispose()}
+}
+function Get-PPPowerTuneRecommendation {
+    param([object[]]$Results)
+    $stable=@($Results | Where-Object {$_.Stable -and $_.AverageHashrate -gt 0 -and $_.AveragePowerWatts -gt 0 -and $_.HashesPerWatt -gt 0})
+    if ($stable.Count -lt 2) {return}
+    $fastest=@($stable | Sort-Object AverageHashrate -Descending)[0]
+    $efficient=@($stable | Sort-Object HashesPerWatt -Descending)[0]
+    $balanced=@($stable | Where-Object {$_.AverageHashrate -ge $fastest.AverageHashrate*0.95} | Sort-Object @{Expression={$_.Profile.Watts}},AveragePowerWatts)[0]
+    [pscustomobject]@{BalancedWatts=$balanced.Profile.Watts;FastestWatts=$fastest.Profile.Watts;EfficientWatts=$efficient.Profile.Watts;
+        BestHashrate=$fastest.AverageHashrate;BalancedHashrate=$balanced.AverageHashrate;BalancedPowerWatts=$balanced.AveragePowerWatts;
+        RetainedHashrate=$balanced.AverageHashrate/$fastest.AverageHashrate;Threshold=0.95}
+}
+function Invoke-PPPowerTune {
+    param([string]$DataRoot,$Configuration,$Installation,[switch]$Authorized,[scriptblock]$Cancelled={$false},[scriptblock]$Progress={param($Sample)},
+        [scriptblock]$Clock={[DateTime]::UtcNow},[scriptblock]$Wait={param($Seconds) Start-Sleep -Seconds $Seconds})
+    if (-not $Authorized) {throw 'Power tuning requires explicit user authorization.'}
+    Restore-PPMiningPower $DataRoot
+    $plan=Get-PPPowerTunePlan $Configuration
+    $profiles=@($plan.Watts | ForEach-Object {[pscustomobject]@{Name=("$_ W");Kernel=$Configuration.PearlHashKernel;Intensity=$Configuration.GpuIntensity;Watts=$_}})
+    $report=[pscustomobject]@{Version=1;Status='Running';StartedUtc=(& $Clock).ToString('o');CompletedUtc='';
+        Context=(Get-PPPowerTuneContext $Configuration $Installation $plan.Devices);
+        Gpus=@($plan.Devices | Select-Object Uuid,Name,MinimumWatts,MaximumWatts,CurrentWatts);Results=@();Recommendation=$null;Error='';RestorationPending=$false}
+    $path=Join-Path $DataRoot 'Backend\power-tuning.json'
+    Write-PPJson $path $report
+    Write-PPPowerEvent $DataRoot ('Power tuning started: '+($plan.Watts -join ', ')+' W. Balanced target: at least 95% of fastest stable hashrate.')
+    try {
+        [void](Invoke-PPBenchmark $DataRoot $Configuration $Installation -Authorized -Profiles $profiles -WarmupSeconds 30 -Seconds 60 -SaveResults $false -Cancelled $Cancelled -Progress $Progress -Clock $Clock -Wait $Wait -ProfileCompleted {
+            param($Result)
+            $report.Results += $Result
+            Write-PPJson $path $report
+            Write-PPPowerEvent $DataRoot ('Power tuning measured '+$Result.Profile.Watts+' W; stable: '+$Result.Stable)
+        })
+        $report.Recommendation=Get-PPPowerTuneRecommendation $report.Results
+        $report.Status='Completed'
+        if (-not $report.Recommendation) {$report.Error='At least two stable measurements are needed for a recommendation. Review cooling, pool connectivity, and measurement stability.'}
+    } catch {$report.Status=if($_.Exception.Message -like 'Benchmark cancelled*'){'Cancelled'}else{'Interrupted'};$report.Error=$_.Exception.Message;throw}
+    finally {
+        $report.CompletedUtc=(& $Clock).ToString('o')
+        $report.RestorationPending=Test-Path -LiteralPath (Join-Path $DataRoot 'Runtime\gpu-power-recovery.json')
+        Write-PPJson $path $report
+        Write-PPPowerEvent $DataRoot ('Power tuning '+$report.Status+': '+$report.Error)
+    }
+    $report
+}
+function Set-PPPowerTuneRecommendation {
+    param([string]$DataRoot,$Configuration)
+    if (Test-Path -LiteralPath (Join-Path $DataRoot 'Runtime\gpu-power-recovery.json')) {throw 'Original GPU power restoration is pending. Restore it before applying a tuning result.'}
+    $status=Read-PPJson (Join-Path $DataRoot 'Runtime\backend-status.json')
+    if (-not (Test-PPFreshTimestamp $status.UpdatedUtc) -or $status.Desired -or $status.Operation -or $status.State -notin @('STOPPED','PAUSED')) {throw 'Pause mining and wait for tuning to finish before applying a result.'}
+    foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $DataRoot 'Runtime') -Filter 'request-*.json')) {
+        if ((Read-PPJson $file.FullName).Action -in @('Tune','Benchmark')) {throw 'A benchmark is queued. Wait before applying a result.'}
+    }
+    $report=Read-PPJson (Join-Path $DataRoot 'Backend\power-tuning.json')
+    if ($report.Status -ne 'Completed' -or $report.RestorationPending -or -not $report.Recommendation) {throw 'Complete a successful power tune before applying a recommendation.'}
+    $installation=Read-PPInstallation $DataRoot
+    $devices=@(Get-PPPowerDevices $Configuration.GpuList)
+    if ($report.Context -ne (Get-PPPowerTuneContext $Configuration $installation $devices)) {throw 'GPU, miner, or mining settings changed. Run power tuning again.'}
+    $recommendation=Get-PPPowerTuneRecommendation @($report.Results)
+    if (-not $recommendation) {throw 'No stable balanced recommendation is available.'}
+    $watts=[double]$recommendation.BalancedWatts
+    foreach ($device in $devices) {
+        if (-not $device.Supported -or $watts -lt $device.MinimumWatts -or $watts -gt [Math]::Min($device.MaximumWatts,$device.CurrentWatts)) {throw 'Recommended watts no longer fit the GPU limits. Run tuning again.'}
+    }
+    $candidate=$Configuration | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+    $candidate | Add-Member NoteProperty MiningPowerLimitWatts $watts -Force
+    Save-PPConfiguration $candidate $DataRoot
+    $Configuration | Add-Member NoteProperty MiningPowerLimitWatts $watts -Force
+    Write-PPPowerEvent $DataRoot "Balanced mining power limit saved: $watts W. It will apply only on the next mining session."
+    $watts
+}
+function Test-PPPowerTuneCancelRequest {
+    param([string]$DataRoot,[string]$PanelId,[DateTime]$StartedUtc)
+    foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $DataRoot 'Runtime') -Filter 'request-*.json')) {
+        try {
+            $request=Read-PPJson $file.FullName
+            if ($request.Action -eq 'CancelTune' -and $request.PanelId -ceq $PanelId -and
+                (Test-PPFreshTimestamp $request.RequestedUtc 120) -and [DateTime]::Parse($request.RequestedUtc).ToUniversalTime() -ge $StartedUtc) {
+                Remove-Item -LiteralPath $file.FullName -Force
+                return $true
+            }
+        } catch { }
+    }
+    $false
+}
+function Repair-PPInterruptedPowerTune {
+    param([string]$DataRoot)
+    $path=Join-Path $DataRoot 'Backend\power-tuning.json'
+    if (-not (Test-Path -LiteralPath $path)) {return}
+    try {
+        $report=Read-PPJson $path
+        if ($report.Status -eq 'Running' -or $report.RestorationPending) {
+            $report.Status='Interrupted';$report.Recommendation=$null
+            $report.Error='The previous power tune was interrupted. Run tuning again before applying a recommendation.'
+            $report.CompletedUtc=[DateTime]::UtcNow.ToString('o')
+            $report.RestorationPending=Test-Path -LiteralPath (Join-Path $DataRoot 'Runtime\gpu-power-recovery.json')
+            Write-PPJson $path $report
+            Write-PPPowerEvent $DataRoot ('Power tuning crash recovery: marked interrupted; original power restoration pending: '+$report.RestorationPending)
+        }
+    } catch {Write-PPPowerEvent $DataRoot ('Power tuning report recovery failed: '+$_.Exception.Message) -Throttle}
+}

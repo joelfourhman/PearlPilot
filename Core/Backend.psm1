@@ -54,7 +54,7 @@ function Get-PPBackendDisplaySnapshot {
 
 function Send-PPBackendRequest {
     param([string]$DataRoot,
-        [ValidateSet('Check','Install','Diagnostics','Rollback','Retry','Benchmark')][string]$Action,
+        [ValidateSet('Check','Install','Diagnostics','Rollback','Retry','Benchmark','Tune','CancelTune')][string]$Action,
         [string]$Version='', [string]$PanelId='')
     $request=[pscustomobject]@{Action=$Action;Version=$Version;PanelId=$PanelId;RequestedUtc=[DateTime]::UtcNow.ToString('o')}
     $name='request-'+[DateTime]::UtcNow.Ticks+'-'+[guid]::NewGuid().ToString('N')+'.json'
@@ -63,13 +63,13 @@ function Send-PPBackendRequest {
 
 function Assert-PPBackendRequest {
     param($Request, $Intent, [DateTime]$NowUtc=[DateTime]::UtcNow)
-    if ((Get-PPOption $Request 'Action') -notin @('Check','Install','Diagnostics','Rollback','Retry','Benchmark')) {
+    if ((Get-PPOption $Request 'Action') -notin @('Check','Install','Diagnostics','Rollback','Retry','Benchmark','Tune','CancelTune')) {
         throw 'Unknown backend operation.'
     }
     if (-not (Test-PPFreshTimestamp (Get-PPOption $Request 'RequestedUtc' '') 120 $NowUtc)) {
         throw 'Backend request expired or has an invalid timestamp. Submit it again.'
     }
-    if ($Request.Action -in @('Benchmark') -and ($Intent.ShouldMine -or $Intent.Status -ne 'Backend panel open' -or
+    if ($Request.Action -in @('Benchmark','Tune','CancelTune') -and ($Intent.ShouldMine -or $Intent.Status -ne 'Backend panel open' -or
         -not (Get-PPOption $Request 'PanelId' '') -or (Get-PPOption $Request 'PanelId') -cne (Get-PPOption $Intent 'PanelId') -or
         -not (Test-PPFreshTimestamp $Intent.UpdatedUtc 15 $NowUtc))) {
         throw 'Benchmark requires a current, open backend panel with mining paused.'
@@ -697,52 +697,96 @@ function New-PPControllerState {
 
 function Invoke-PPBenchmark {
     param([string]$DataRoot, $Configuration, $Installation, [switch]$Authorized,
-        [ValidateRange(30,180)][int]$Seconds=60, [scriptblock]$Cancelled={ $false }, [scriptblock]$Progress={param($Sample)})
-    if (-not $Authorized) { throw 'Benchmark requires explicit user authorization.' }
-    if (Test-PPOtherMinerRunning (Get-PPOption $Configuration 'WildRigPath' '') $null) { throw 'Stop native WildRig before benchmarking.' }
+        [ValidateRange(30,180)][int]$Seconds=60, [scriptblock]$Cancelled={ $false }, [scriptblock]$Progress={param($Sample)},
+        [object[]]$Profiles=@(), [ValidateRange(0,120)][int]$WarmupSeconds=0, [bool]$SaveResults=$true,
+        [scriptblock]$ProfileCompleted={param($Result)}, [scriptblock]$Clock={ [DateTime]::UtcNow },
+        [scriptblock]$Wait={param($Seconds) Start-Sleep -Seconds $Seconds})
+    if (-not $Authorized) {throw 'Benchmark requires explicit user authorization.'}
+    if (Test-PPOtherMinerRunning (Get-PPOption $Configuration 'WildRigPath' '') $null) {throw 'Stop native WildRig before benchmarking.'}
     $identity=Get-PPBackendIdentity $DataRoot
-    $profiles=@([pscustomobject]@{Name='WildRig defaults';Kernel='';Intensity=''},
-        [pscustomobject]@{Name='Configured PearlHash profile';Kernel=$Configuration.PearlHashKernel;Intensity=$Configuration.GpuIntensity})
-    $results=@()
+    if (-not $Profiles.Count) {
+        $Profiles=@([pscustomobject]@{Name='WildRig defaults';Kernel='';Intensity=''},
+            [pscustomobject]@{Name='Configured PearlHash profile';Kernel=$Configuration.PearlHashKernel;Intensity=$Configuration.GpuIntensity})
+    }
+    $results=@();$index=0
     try {
-        foreach ($profile in $profiles) {
+        foreach ($profile in $Profiles) {
+            $index++
             $cfg=$Configuration | ConvertTo-Json -Depth 20 | ConvertFrom-Json
-            $cfg.PearlHashKernel=$profile.Kernel; $cfg.GpuIntensity=$profile.Intensity
+            $cfg.PearlHashKernel=$profile.Kernel;$cfg.GpuIntensity=$profile.Intensity
+            if ($profile.PSObject.Properties['Watts']) {$cfg | Add-Member NoteProperty MiningPowerLimitWatts $profile.Watts -Force}
             [void](Get-PPMiningArgv $cfg $Installation.Help)
+            # Check safety before applying power or launching the miner, then on every poll.
+            $gpu=Get-PPBenchmarkGpu $cfg $Cancelled (& $Clock)
             [void](Start-PPMiningPower $DataRoot $cfg)
-            if (& $Cancelled) {throw 'Benchmark cancelled during GPU power preparation.'}
+            $gpu=Get-PPBenchmarkGpu $cfg $Cancelled (& $Clock)
             [void](Start-PPDockerMiner $identity $cfg $Installation)
-            $samples=@(); $last=$null
-            $end=[DateTime]::UtcNow.AddSeconds($Seconds)
-            while ([DateTime]::UtcNow -lt $end) {
-                if (& $Cancelled) { throw 'Benchmark cancelled; mining stopped.' }
-                if (Test-PPGamingProcess $cfg.GamingProcesses) { throw 'Configured gaming application detected; benchmark stopped.' }
-                $gpu=Get-PPGpuTemperature $cfg.GpuList
-                if (-not $gpu.Available -or $gpu.TemperatureC -ge $cfg.TemperatureLimitC) { throw 'Thermal safety stopped the benchmark.' }
+            $samples=@();$last=$null;$first=$null;$errors=@();$polls=0
+            $started=& $Clock;$end=$started.AddSeconds($WarmupSeconds+$Seconds)
+            while ((& $Clock) -lt $end) {
+                $now=& $Clock
+                $gpu=Get-PPBenchmarkGpu $cfg $Cancelled $now
                 $metrics=Get-PPDockerTelemetry $identity $Installation
-                if (-not $metrics -or -not $metrics.ContainerRunning) { throw 'Benchmark miner exited.' }
-                [void](Invoke-PPDocker @('exec',$identity.Name,'touch','/tmp/pearlpilot.lease'))
-                $last=$metrics
-                if ($metrics.Hashrate -gt 0 -and @($gpu.Gpus | Where-Object {$null -eq $_.PowerWatts}).Count -eq 0) {
-                    $samples += [pscustomobject]@{Hashrate=$metrics.Hashrate;PowerWatts=($gpu.Gpus | Measure-Object PowerWatts -Sum).Sum}
+                if (-not $metrics -or -not $metrics.ContainerRunning) {throw 'Benchmark miner exited.'}
+                [void](Invoke-PPDocker @('exec',$identity.Name,'touch','/tmp/pearlpilot.lease') -TimeoutSeconds 5)
+                $now=& $Clock
+                $last=$metrics;$elapsed=($now-$started).TotalSeconds
+                $phase=if($elapsed -lt $WarmupSeconds){'Warming up'}else{'Measuring'}
+                $progressSample=$metrics.PSObject.Copy()
+                foreach($entry in @(@('BenchmarkName',$profile.Name),@('BenchmarkPhase',$phase),@('BenchmarkIndex',$index),@('BenchmarkCount',$Profiles.Count),@('BenchmarkWatts',(Get-PPOption $profile 'Watts')))) {
+                    $progressSample | Add-Member NoteProperty $entry[0] $entry[1] -Force
                 }
-                & $Progress $metrics
-                Start-Sleep -Seconds 3
+                & $Progress $progressSample
+                if ($elapsed -ge $WarmupSeconds) {
+                    $polls++
+                    if (-not $first) {$first=$metrics}
+                    $errors += @(Get-PPOption $metrics 'RecentErrors' @())
+                    $watts=Get-PPGpuPower $gpu $now -RequirePositive
+                    $hash=Get-PPOption $metrics 'Hashrate'
+                    $lastHash=Get-PPOption $metrics 'LastHashUtc'
+                    $selectedCount=@($cfg.GpuList -split ',' | Select-Object -Unique).Count
+                    if ($null -ne $hash -and $hash -gt 0 -and -not [double]::IsNaN($hash) -and -not [double]::IsInfinity($hash) -and
+                        $null -ne $watts -and @($gpu.Gpus).Count -eq $selectedCount -and $metrics.PoolConnected -eq $true -and
+                        (-not $lastHash -or (Test-PPFreshTimestamp $lastHash 15 $now))) {
+                        $samples += [pscustomobject]@{Hashrate=[double]$hash;PowerWatts=$watts;TemperatureC=$gpu.TemperatureC}
+                    }
+                }
+                & $Wait 3
             }
-            Stop-PPDockerMiner $identity -Remove
-            Restore-PPMiningPower $DataRoot
-            $hash=$null; $power=$null; $efficiency=$null; $rejectRate=$null
+            try {Stop-PPDockerMiner $identity -Remove} finally {Restore-PPMiningPower $DataRoot}
+            $hash=$null;$power=$null;$efficiency=$null;$variation=$null;$rejectRate=$null;$accepted=$null;$rejected=$null
             if ($samples.Count) {
-                $hash=($samples | Measure-Object Hashrate -Average).Average; $power=($samples | Measure-Object PowerWatts -Average).Average
-                if ($power -gt 0) {$efficiency=$hash/$power}
+                $hash=($samples | Measure-Object Hashrate -Average).Average;$power=($samples | Measure-Object PowerWatts -Average).Average
+                $efficiency=$hash/$power
+                $variance=0.0;foreach($sample in $samples){$variance += [Math]::Pow($sample.Hashrate-$hash,2)}
+                $variation=[Math]::Sqrt($variance/$samples.Count)/$hash
             }
-            if ($last -and $null -ne $last.Accepted -and $null -ne $last.Rejected -and ($last.Accepted+$last.Rejected) -gt 0) {$rejectRate=$last.Rejected/($last.Accepted+$last.Rejected)}
-            $results += [pscustomobject]@{Profile=$profile;Seconds=$Seconds;Samples=$samples.Count;AverageHashrate=$hash;AveragePowerWatts=$power;HashesPerWatt=$efficiency;
-                RejectedShareRate=$rejectRate;Accepted=$(if($last){$last.Accepted}else{$null});RecentErrors=$(if($last){$last.RecentErrors}else{@()});Stable=($samples.Count -ge 3 -and $last.PoolConnected -eq $true)}
+            if ($first -and $last) {
+                if ($null -ne (Get-PPOption $first 'Accepted') -and $null -ne (Get-PPOption $last 'Accepted')) {$accepted=[Math]::Max(0,$last.Accepted-$first.Accepted)}
+                if ($null -ne (Get-PPOption $first 'Rejected') -and $null -ne (Get-PPOption $last 'Rejected')) {$rejected=[Math]::Max(0,$last.Rejected-$first.Rejected)}
+                if ($null -ne $accepted -and $null -ne $rejected -and ($accepted+$rejected) -gt 0) {$rejectRate=$rejected/($accepted+$rejected)}
+            }
+            $errors=@($errors | Where-Object {$_} | Select-Object -Unique)
+            $result=[pscustomobject]@{Profile=$profile;Seconds=$Seconds;WarmupSeconds=$WarmupSeconds;Samples=$samples.Count;
+                AverageHashrate=$hash;AveragePowerWatts=$power;HashesPerWatt=$efficiency;HashrateVariation=$variation;
+                PeakTemperatureC=$(if($samples.Count){($samples | Measure-Object TemperatureC -Maximum).Maximum}else{$null});
+                RejectedShareRate=$rejectRate;Accepted=$accepted;RecentErrors=$errors;
+                Stable=($samples.Count -ge 10 -and $samples.Count -ge $polls*0.8 -and $variation -le 0.05 -and $errors.Count -eq 0 -and ($null -eq $rejectRate -or $rejectRate -le 0.02))}
+            $results += $result
+            & $ProfileCompleted $result
         }
-        Write-PPJson (Join-Path $DataRoot 'Backend\benchmark.json') $results
+        if ($SaveResults) {Write-PPJson (Join-Path $DataRoot 'Backend\benchmark.json') $results}
         $results
     } finally {try {Stop-PPDockerMiner $identity -Remove} finally {Restore-PPMiningPower $DataRoot}}
+}
+
+function Get-PPBenchmarkGpu {
+    param($Configuration,[scriptblock]$Cancelled,[DateTime]$NowUtc=[DateTime]::UtcNow)
+    if (& $Cancelled) {throw 'Benchmark cancelled; mining stopped.'}
+    if (Test-PPGamingProcess $Configuration.GamingProcesses) {throw 'Configured gaming application detected; benchmark stopped.'}
+    $gpu=Get-PPGpuTemperature $Configuration.GpuList
+    if (-not $gpu.Available -or -not (Get-PPTelemetryFreshness $gpu $NowUtc).Fresh -or $gpu.TemperatureC -ge $Configuration.TemperatureLimitC) {throw 'Thermal safety stopped the benchmark.'}
+    $gpu
 }
 
 function Stop-PPControllerMiner {

@@ -433,7 +433,7 @@ Test-Case 'History and Logs use an explicit section switch with balanced mainten
         $activity.Buttons.Tools.PerformClick()
         Assert-True ($activity.Panels.Tools.Visible -and -not $activity.Panels.Logs.Visible)
         $buttons=@(Get-TestMenuControls $activity.Panels.Tools | Where-Object { $_ -is [Windows.Forms.Button] })
-        Assert-True ($buttons.Count -eq 4)
+        Assert-True ($buttons.Count -eq 5)
         Assert-True (@($buttons | Select-Object -ExpandProperty Top -Unique).Count -eq 1) 'Maintenance actions must occupy one balanced row.'
         Assert-False (@($buttons | Where-Object { $_.Text -in @('Update','Check for updates') }).Count -gt 0)
         foreach ($section in @('Logs','Tools')) {
