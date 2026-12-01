@@ -15,6 +15,70 @@
     Assert-True ($history.Samples.Count -eq 1 -and $null -eq $history.LastAccepted)
 }
 
+Test-Case 'Shares per minute excludes existing totals and waits for a full rolling five minutes' {
+    $now=[DateTime]::UtcNow; $history=New-PPMiningHistory
+    $snapshot=[pscustomobject]@{UpdatedUtc='';State='MINING';Telemetry=[pscustomobject]@{Accepted=0}}
+    for ($i=0;$i -le 60;$i++) {
+        $at=$now.AddSeconds(10*$i);$snapshot.UpdatedUtc=$at.ToString('o');$snapshot.Telemetry.Accepted=10000+3*$i
+        Update-PPMiningHistory $history $snapshot 'test' $at
+        $latest=$history.Samples[$history.Samples.Count-1]
+        if ($i -lt 30) {Assert-True ($null -eq $latest.SharesPerMinute)} else {Assert-True ($latest.SharesPerMinute -eq 18)}
+    }
+}
+Test-Case 'Steady accepted counter produces a real zero rate after five minutes' {
+    $now=[DateTime]::UtcNow; $history=New-PPMiningHistory
+    foreach ($offset in (0..30 | ForEach-Object {$_*10})) {
+        $at=$now.AddSeconds($offset)
+        Update-PPMiningHistory $history ([pscustomobject]@{UpdatedUtc=$at.ToString('o');State='MINING';Telemetry=[pscustomobject]@{Accepted=700}}) 'test' $at
+    }
+    Assert-True ($history.Samples[30].SharesPerMinute -eq 0)
+}
+Test-Case 'Irregular share polling interpolates the five-minute boundary and reports shares per minute' {
+    $now=[DateTime]::UtcNow; $history=New-PPMiningHistory
+    foreach ($offset in (@(0..29 | ForEach-Object {$_*10})+@(301))) {
+        $at=$now.AddSeconds($offset)
+        Update-PPMiningHistory $history ([pscustomobject]@{UpdatedUtc=$at.ToString('o');State='MINING';Telemetry=[pscustomobject]@{Accepted=(100+2*$offset)}}) 'test' $at
+    }
+    Assert-True ($history.Samples[30].SharesPerMinute -eq 120 -and $history.ShareRatePerMinute -eq 120)
+}
+Test-Case 'Expired repeated timestamps create one gap and require a fresh rate window' {
+    $now=[DateTime]::UtcNow; $history=New-PPMiningHistory
+    $snapshot=[pscustomobject]@{UpdatedUtc='';State='MINING';Telemetry=[pscustomobject]@{Accepted=0}}
+    foreach ($offset in @(0,10,20,30,40,50,60)) {
+        $at=$now.AddSeconds($offset);$snapshot.UpdatedUtc=$at.ToString('o');$snapshot.Telemetry.Accepted=$offset
+        Update-PPMiningHistory $history $snapshot 'test' $at
+    }
+    Update-PPMiningHistory $history $snapshot 'test' $now.AddSeconds(76)
+    Update-PPMiningHistory $history $snapshot 'test' $now.AddSeconds(77)
+    Assert-True ($history.Samples.Count -eq 8 -and $null -eq $history.Samples[7].SharesPerMinute)
+    $snapshot.UpdatedUtc=$now.AddSeconds(80).ToString('o');$snapshot.Telemetry.Accepted=90
+    Update-PPMiningHistory $history $snapshot 'test' $now.AddSeconds(80)
+    Assert-True ($null -eq $history.Samples[8].SharesPerMinute)
+}
+Test-Case 'A miner uptime reset breaks the rate even when the new accepted total is higher' {
+    $now=[DateTime]::UtcNow; $history=New-PPMiningHistory
+    $snapshot=[pscustomobject]@{UpdatedUtc='';State='MINING';Telemetry=[pscustomobject]@{Accepted=0;MinerUptimeSeconds=0}}
+    foreach ($offset in @(0,10,20,30,40,50,60,70)) {
+        $at=$now.AddSeconds($offset);$snapshot.UpdatedUtc=$at.ToString('o')
+        $snapshot.Telemetry.Accepted=if($offset -eq 70){1000}else{$offset}
+        $snapshot.Telemetry.MinerUptimeSeconds=if($offset -eq 70){1}else{100+$offset}
+        Update-PPMiningHistory $history $snapshot 'test' $at
+    }
+    Assert-True ($history.Samples[7].Reset -and $null -eq $history.Samples[7].SharesPerMinute)
+}
+Test-Case 'A telemetry gap or pause cannot bridge accepted counters into a share rate' {
+    $now=[DateTime]::UtcNow
+    foreach ($pause in @($false,$true)) {
+        $history=New-PPMiningHistory
+        foreach ($offset in @(0,10,20,30,40,50,60,90)) {
+            $at=$now.AddSeconds($offset)
+            $state=if ($pause -and $offset -eq 60) {'PAUSED'} else {'MINING'}
+            Update-PPMiningHistory $history ([pscustomobject]@{UpdatedUtc=$at.ToString('o');State=$state;Telemetry=[pscustomobject]@{Accepted=$offset}}) 'test' $at
+        }
+        Assert-True ($null -eq $history.Samples[$history.Samples.Count-1].SharesPerMinute)
+    }
+}
+
 Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings at supported sizes' {
     $dataRoot=Initialize-PPDataRoot (Join-Path $testRoot ('.test-output\dashboard-'+[guid]::NewGuid().ToString('N')))
     $appRoot=$root; $iconPath=Join-Path $root 'Assets\PearlPilot.ico'
@@ -47,7 +111,7 @@ Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings
         for ($seconds=-840; $seconds -le 0; $seconds+=10) {
             $at=$now.AddSeconds($seconds)
             $gpu.UpdatedUtc=$at.ToString('o'); $gpu.TemperatureC=64+3*[Math]::Sin($seconds/80)
-            $backend.UpdatedUtc=$at.ToString('o'); $backend.Telemetry.Accepted=[int](($seconds+840)/7)
+            $backend.UpdatedUtc=$at.ToString('o'); $backend.Telemetry.Accepted=[int](($seconds+840)/7); $backend.Telemetry.Hashrate=(400+20*[Math]::Sin($seconds/60))*1e12
             Update-PPTemperatureHistory $temperatures $gpu '0' 0 0 $at
             Update-PPMiningHistory $mining $backend 'preview' $at
         }
@@ -55,6 +119,11 @@ Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings
         $stats.MineButton.Text='Stop mining'
         Update-PPHistoryPage $stats.TemperaturePlot $temperatures $gpu 82 $now -ThermalState $heat
         Update-PPMiningChart $stats.MiningPlot $mining $now
+        Assert-True ($stats.MiningPlot.Detail.Text -eq 'Hashrate (TH/s) · last 5 minutes')
+        $points=@($stats.MiningPlot.Chart.Series[0].Points | Where-Object {-not $_.IsEmpty})
+        Assert-True ($points.Count -gt 0 -and @($points | Where-Object {$_.YValues[0] -lt 380 -or $_.YValues[0] -gt 420}).Count -eq 0) 'The plotted values must be hashrate in TH/s.'
+
+        Assert-True ($stats.Shares.Hint.Text -match '/min · 5-min average')
         Assert-True ($stats.Session.PoolConnected.Text -eq 'Connected' -and $stats.Session.Count -eq 1)
         $technicalLabels=@(Get-TestMenuControls $stats.Mining | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -match 'Rejected shares|Stale shares|Miner uptime|Container uptime|Last share|Installed WildRig' })
         Assert-True ($technicalLabels.Count -eq 0 -and $stats.SessionNotes.Text -eq '') 'Mining must show essentials without technical rows or version notes.'
@@ -64,12 +133,36 @@ Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings
         Assert-True ($metricChanges.Count -eq 0) 'Identical polling results must not rewrite hashrate.'
         $styleMethod=[Windows.Forms.Control].GetMethod('GetStyle',[Reflection.BindingFlags]'Instance,NonPublic')
         Assert-True ($styleMethod.Invoke($stats.Hashrate.Value,@([Windows.Forms.ControlStyles]::OptimizedDoubleBuffer))) 'Live metrics must buffer background and text painting together.'
+        # Exercise changing values, not only repeated identical snapshots: Label
+        # used to invalidate and relayout the metric's parent on each new sample.
+        $metricParent=$stats.Hashrate.Value.Parent
+        $metricEvents=[pscustomobject]@{Layouts=0;Invalidations=0}
+        $onLayout={ $metricEvents.Layouts++ }.GetNewClosure()
+        $onInvalidated={ $metricEvents.Invalidations++ }.GetNewClosure()
+        $metricParent.Add_Layout($onLayout); $metricParent.Add_Invalidated($onInvalidated)
+        $metricBounds=$stats.Hashrate.Value.Bounds
+        try {
+            foreach ($rate in @(9.9e12,99.9e12,431.4e12,1000.1e12)) {
+                $backend.Telemetry.Hashrate=$rate
+                Update-PPStatisticsPage $stats $backend $gpu 'Manual mining' '' -ThermalState $heat -NowUtc $now
+                [Windows.Forms.Application]::DoEvents()
+                Assert-True ($stats.Hashrate.Value.Text -eq ('{0:N1} TH/s' -f ($rate/1e12))) 'Every new hashrate must still be displayed.'
+                Assert-True ($stats.Hashrate.Value.Bounds -eq $metricBounds) 'Changing digit widths must not resize the metric.'
+            }
+            Assert-True ($metricEvents.Layouts -eq 0 -and $metricEvents.Invalidations -eq 0) 'New hashrate samples must not relayout or erase the parent panel.'
+        } finally {
+            $metricParent.Remove_Layout($onLayout); $metricParent.Remove_Invalidated($onInvalidated)
+        }
+        $backend.Telemetry.Hashrate=400e12
+        Update-PPStatisticsPage $stats $backend $gpu 'Manual mining' '' -ThermalState $heat -NowUtc $now
         $changes=[pscustomobject]@{Count=0}
         $stats.TemperaturePlot.Freshness.Add_TextChanged({ $changes.Count++ }.GetNewClosure())
         foreach ($offset in @(1,2,3)) { Update-PPHistoryPage $stats.TemperaturePlot $temperatures $gpu 82 $now.AddSeconds($offset) -ThermalState $heat }
         Assert-True ($changes.Count -eq 0) 'The footer must not be assigned two different values per refresh.'
         Assert-True ($stats.TemperaturePlot.Freshness.Text -notmatch 'GPU') 'The redundant GPU footer label should be removed.'
-        foreach ($size in @((New-Object Drawing.Size(940,700)),(New-Object Drawing.Size(1180,800)))) {
+        Assert-True ($window.Form.ClientSize.Height -le 600) 'Overview should open at a compact height.'
+        $previousChartHeight=0
+        foreach ($size in @((New-Object Drawing.Size(940,600)),(New-Object Drawing.Size(940,700)),(New-Object Drawing.Size(1180,800)),(New-Object Drawing.Size(1800,1100)))) {
             $window.Form.ClientSize=$size
             [Windows.Forms.Application]::DoEvents()
             Assert-False $window.Pages.Statistics.VerticalScroll.Visible "Unified dashboard scrollbar: client $($window.Pages.Statistics.ClientSize); content $($stats.Heading.Parent.Bounds); display $($window.Pages.Statistics.DisplayRectangle)."
@@ -79,6 +172,9 @@ Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings
             Assert-True ($stats.TemperaturePlot.Chart.Height -eq $stats.MiningPlot.Chart.Height) 'Chart heights must match.'
             Assert-True ($stats.TemperaturePlot.Chart.ChartAreas[0].InnerPlotPosition.ToString() -eq $stats.MiningPlot.Chart.ChartAreas[0].InnerPlotPosition.ToString()) 'Plot areas must use the same geometry.'
             Assert-True ($stats.TemperaturePlot.Chart.Height -gt 120 -and $stats.MiningPlot.Chart.Height -gt 120)
+            Assert-True ($stats.Body.Bottom -eq $window.Pages.Statistics.ClientSize.Height) 'Overview must fill the available page without unused space below.'
+            Assert-True ($stats.TemperaturePlot.Chart.Height -gt $previousChartHeight) 'Charts should use the extra height when the window grows.'
+            $previousChartHeight=$stats.TemperaturePlot.Chart.Height
             $stats.SessionNotes.Text=(@('Long diagnostic message')*100) -join "`r`n"
             $stats.GpuNotes.Text=(@('Long heat warning')*100) -join "`r`n"
             [Windows.Forms.Application]::DoEvents()
@@ -108,4 +204,78 @@ Test-Case 'Sidebar-free dashboard renders two main charts and top-level Settings
         $absolute=[IO.Path]::GetFullPath($dataRoot)
         if ($absolute.StartsWith([IO.Path]::GetFullPath((Join-Path $testRoot '.test-output'))+[IO.Path]::DirectorySeparatorChar)) { Remove-Item -LiteralPath $absolute -Recurse -Force }
     }
+}
+Test-Case 'Hashrate history works without share counts and rejects stale throughput' {
+    $now=[DateTime]::UtcNow;$history=New-PPMiningHistory
+    $snapshot=[pscustomobject]@{UpdatedUtc=$now.ToString('o');State='MINING';Telemetry=[pscustomobject]@{Hashrate=400e12;LastHashUtc=$now.ToString('o')}}
+    Update-PPMiningHistory $history $snapshot 'test' $now
+    Assert-True ($history.Samples[0].HashrateTHs -eq 400 -and $null -eq $history.Samples[0].Accepted)
+    $snapshot.UpdatedUtc=$now.AddSeconds(10).ToString('o');$snapshot.Telemetry.Hashrate=0
+    Update-PPMiningHistory $history $snapshot 'test' $now.AddSeconds(10)
+    Assert-True ($history.Samples[1].HashrateTHs -eq 0)
+    $snapshot.UpdatedUtc=$now.AddSeconds(50).ToString('o');$snapshot.Telemetry.Hashrate=400e12
+    Update-PPMiningHistory $history $snapshot 'test' $now.AddSeconds(50)
+    Assert-True ($null -eq $history.Samples[2].HashrateTHs)
+}
+Test-Case 'Temperature chart keeps the cutoff in its adaptive range and shows resume only while cooling' {
+    $form=New-Object Windows.Forms.Form
+    try {
+        $form.ClientSize=New-Object Drawing.Size(500,300)
+        $hostPanel=New-Object Windows.Forms.Panel;$hostPanel.Dock='Fill';$form.Controls.Add($hostPanel)
+        $page=Add-PPHistoryPage $hostPanel -Compact -Embedded
+        $now=[DateTime]::UtcNow;$history=New-PPTemperatureHistory
+        $gpu=[pscustomobject]@{Available=$true;TemperatureC=79;UpdatedUtc=$now.ToString('o')}
+        Update-PPTemperatureHistory $history $gpu '0' 0 0 $now
+        $heat=New-PPThermalState
+        Update-PPHistoryPage $page $history $gpu 84 $now -ThermalState $heat
+        $axis=$page.Chart.ChartAreas[0].AxisY
+        Assert-True ($axis.Minimum -eq 75 -and $axis.Maximum -eq 85)
+        Assert-False $page.Chart.Series['Resume'].Enabled
+        Assert-True ($page.Chart.Series['Cutoff'].Points[0].Label -eq 'Cutoff 84 °C')
+        Assert-True ($page.Chart.Series['Temperature'].Points[0].Label -eq '79 °C')
+        $heat.Safe=$false;$heat.Warning='Cooling'
+        Update-PPHistoryPage $page $history $gpu 84 $now.AddSeconds(1) -ThermalState $heat
+        Assert-True ($page.Chart.Series['Resume'].Enabled -and $page.Freshness.Text -match '74 °C')
+        $heat.Safe=$true;$heat.Warning='Normal'
+        Update-PPHistoryPage $page $history $gpu 84 $now.AddSeconds(2) -ThermalState $heat
+        Assert-False $page.Chart.Series['Resume'].Enabled
+        Assert-True ($heat.Safe -and $heat.Cutoffs -eq 0) 'Chart changes must not mutate thermal policy.'
+    } finally {$form.Dispose()}
+}
+
+Test-Case 'Live axes exclude old startup readings but include real drops in the visible window' {
+    $form=New-Object Windows.Forms.Form
+    try {
+        $form.ClientSize=New-Object Drawing.Size(1000,320)
+        $hostPanel=New-Object Windows.Forms.Panel;$hostPanel.Dock='Fill';$form.Controls.Add($hostPanel)
+        $plot=Add-PPMiningChart $hostPanel -Embedded
+        $now=[DateTime]::UtcNow;$history=New-PPMiningHistory
+        [void]$history.Samples.Add([pscustomobject]@{At=$now.AddMinutes(-8);HashrateTHs=0;Reset=$false})
+        foreach ($offset in @(-280,-270,-260,-250,-240,-230,-220,-210,-200,-190,-180,-170,-160,-150,-140,-130,-120,-110,-100,-90,-80,-70,-60,-50,-40,-30,-20,-10,0)) {
+            [void]$history.Samples.Add([pscustomobject]@{At=$now.AddSeconds($offset);HashrateTHs=420;Reset=$false})
+        }
+        $history.Revision++
+        Update-PPMiningChart $plot $history $now
+        $axis=$plot.Chart.ChartAreas[0].AxisY
+        Assert-True ($axis.Minimum -ge 390 -and $axis.Minimum -lt 420 -and $axis.Maximum -gt 420 -and $axis.Maximum -le 460)
+        Assert-True ($axis.Maximum-$axis.Minimum -ge 42) 'Steady throughput needs a sensible minimum range.'
+        Assert-True ([Math]::Abs(($plot.Chart.ChartAreas[0].AxisX.Maximum-$plot.Chart.ChartAreas[0].AxisX.Minimum)*1440-5) -lt 0.001)
+        [void]$history.Samples.Add([pscustomobject]@{At=$now.AddSeconds(2);HashrateTHs=0;Reset=$false});$history.Revision++
+        Update-PPMiningChart $plot $history $now.AddSeconds(2)
+        Assert-True ($axis.Minimum -eq 0 -and $axis.Maximum -ge 420) 'A real recent drop to zero must remain visible.'
+    } finally {$form.Dispose()}
+}
+Test-Case 'Temperature scaling ignores expired idle samples and still includes all recent values and cutoff' {
+    $form=New-Object Windows.Forms.Form
+    try {
+        $hostPanel=New-Object Windows.Forms.Panel;$hostPanel.Dock='Fill';$form.Controls.Add($hostPanel)
+        $plot=Add-PPHistoryPage $hostPanel -Compact -Embedded
+        $now=[DateTime]::UtcNow;$history=New-PPTemperatureHistory
+        [void]$history.Samples.Add([pscustomobject]@{At=$now.AddMinutes(-8);TemperatureC=39})
+        [void]$history.Samples.Add([pscustomobject]@{At=$now;TemperatureC=78});$history.Revision++
+        $gpu=[pscustomobject]@{Available=$true;TemperatureC=78;UpdatedUtc=$now.ToString('o')}
+        Update-PPHistoryPage $plot $history $gpu 84 $now -ThermalState (New-PPThermalState)
+        Assert-True ($plot.Chart.ChartAreas[0].AxisY.Minimum -eq 75 -and $plot.Chart.ChartAreas[0].AxisY.Maximum -eq 85)
+        Assert-True ($plot.Chart.Series['Temperature'].Points.Count -eq 1)
+    } finally {$form.Dispose()}
 }

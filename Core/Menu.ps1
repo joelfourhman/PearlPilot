@@ -328,8 +328,8 @@ function Add-PPStatisticsPage {
     $grid.BackColor=$script:menuColors.Surface
     $grid.Padding=New-Object Windows.Forms.Padding(20,14,20,12)
     Set-PPRoundedControl $grid 14
-    # The overview scales its charts to the window instead of creating a scroll
-    # extent. Logs and maintenance output retain their own scrolling controls.
+    # Use a compact initial window, then let both plots share any extra height
+    # when the user resizes or maximizes it. Do not leave an unused bottom row.
     $Page.AutoScroll=$false
     $grid.Dock='Fill'
     $grid.RowStyles[0].SizeType = 'AutoSize'
@@ -370,8 +370,8 @@ function Add-PPStatisticsPage {
     $grid.Controls.Add($heading,0,0)
 
     $sections=New-PPMenuGrid 2 @(0)
-    $performance=New-PPMenuGrid 1 @(36,70,84,0)
-    $mining=New-PPMenuGrid 1 @(36,70,84,0)
+    $performance=New-PPMenuGrid 1 @(36,70,54,0)
+    $mining=New-PPMenuGrid 1 @(36,70,54,0)
     $performance.Margin=New-Object Windows.Forms.Padding(0,0,12,0)
     $mining.Margin=New-Object Windows.Forms.Padding(12,0,0,0)
     $sections.Controls.Add($performance,0,0); $sections.Controls.Add($mining,1,0)
@@ -427,6 +427,7 @@ function Add-PPStatisticsPage {
     $performance.Controls.Add($temperatureHost,0,3); $mining.Controls.Add($miningHost,0,3)
     $temperaturePlot=Add-PPHistoryPage $temperatureHost -Compact -Embedded
     $miningPlot=Add-PPMiningChart $miningHost -Embedded
+    $miningPlot.ShareRateHint=$shares.Hint
     [pscustomobject]@{Status=$status;MineButton=$mineButton;Hashrate=$hashrate;Temperature=$temperature;Shares=$shares;
         Session=$sessionValues;SessionNotes=$sessionNotes;
         GpuPower=$gpuPower;GpuNotes=$gpuNotes;Title=$overviewTitle;GpuStatus=$gpuStatus;MinerStatus=$minerStatus;Update=$update;
@@ -568,10 +569,10 @@ function Add-PPHistoryPage {
     $grid = New-PPMenuGrid 1 @(85,0,52)
     $grid.RowStyles[0].SizeType = 'AutoSize'
     $Page.Controls.Add($grid)
-    $historyHeading=New-PPMenuHeading '' $(if ($Compact) { 'Temperature' } else { 'Temperature History' }) 'Live · last 15 minutes'
+    $historyHeading=New-PPMenuHeading '' $(if ($Compact) { 'Temperature' } else { 'Temperature History' }) 'Live · last 5 minutes'
     if ($Compact) {
         $historyHeading.Dispose()
-        $historyHeading=New-PPChartHeading 'Temperature' 'Live · last 15 minutes'
+        $historyHeading=New-PPChartHeading 'Temperature' 'Live · last 5 minutes'
         $grid.RowStyles[0].SizeType='Absolute'; $grid.RowStyles[0].Height=56
         $grid.Padding=New-Object Windows.Forms.Padding(16,14,16,12)
         $grid.BackColor=$script:menuColors.Surface
@@ -598,9 +599,10 @@ function Add-PPHistoryPage {
         $axis.LabelStyle.Font = New-Object Drawing.Font('Segoe UI',9)
     }
     $area.AxisX.LabelStyle.Format = 'HH:mm'
-    $area.AxisX.Interval = 5
+    $area.AxisX.Interval = 1
     $area.AxisX.IntervalType = 'Minutes'
     $area.AxisY.Title = 'Temperature (°C)'
+    $area.AxisY.IsStartedFromZero=$false
     $area.AxisY.Interval = 10
     if ($Compact) {
         $area.AxisY.Interval=20
@@ -627,7 +629,7 @@ function Add-PPHistoryPage {
         $series.EmptyPointStyle.Color = [Drawing.Color]::Transparent
         if ($name -in @('Cutoff','Resume')) { $series.BorderDashStyle = 'Dash' }
         if ($name -like 'Heat*') { $series.MarkerSize=10; $series.MarkerStyle=if ($name -eq 'Heat stops') { 'Triangle' } else { 'Diamond' } }
-        if ($name -eq 'Temperature') { $series.MarkerStyle='Circle'; $series.MarkerSize=3 }
+        if ($name -eq 'Temperature') {$series.Font=New-Object Drawing.Font('Segoe UI',9)}
         $series.ToolTip = '#VALX{HH:mm:ss}: #VALY{0} °C'
         if ($Compact) { $series.IsVisibleInLegend=$false }
         $chart.Series.Add($series)
@@ -647,7 +649,7 @@ function Add-PPHistoryPage {
     if ($Embedded) { $insights.Visible=$false; $footer.RowStyles[1].Height=0 }
     $grid.Controls.Add($footer,0,2)
     [pscustomobject]@{ Chart=$chart; Freshness=$freshness; Insights=$insights; LastRenderUtc=[DateTime]::MinValue;
-        LastPlotUtc=[DateTime]::MinValue; PlotRevision=-1; PlotLimit=0; Compact=[bool]$Compact }
+        LastPlotUtc=[DateTime]::MinValue; PlotRevision=-1; PlotLimit=0; PlotCooling=$false; Compact=[bool]$Compact }
 }
 
 function Update-PPHistoryPage {
@@ -661,41 +663,61 @@ function Update-PPHistoryPage {
     $age = Get-PPTelemetryFreshness $Gpu $NowUtc
     $available = $age.Fresh -and (Get-PPOption $Gpu 'Available' $false)
     $detail = if ($available) { 'Ready' } elseif ($age.Fresh) { 'Unavailable' } elseif ($null -eq $age.AgeSeconds) { 'Connecting' } else { 'Stale' }
-    $footerText=if ($Page.Compact) { '{0} °C cutoff / {1} °C resume' -f $LimitC,($LimitC-10) } else { $detail }
+    $cooling=(Get-PPOption $ThermalState 'Safe' $true) -eq $false -or (Get-PPOption $ThermalState 'Warning') -eq 'Cooling'
+    $footerText=if ($Page.Compact) {if ($cooling) {'Cooling · resumes at {0} °C' -f ($LimitC-10)} else {'Temperature (°C) · last 5 minutes'}} else {$detail}
     Set-PPMenuText $Page.Freshness $footerText
     $Page.Freshness.ForeColor=$script:menuColors[$(if ($Page.Compact) { 'Muted' } elseif ($available) { 'Accent' } else { 'Warning' })]
-    if ($Page.PlotRevision -eq $History.Revision -and $Page.PlotLimit -eq $LimitC -and ($NowUtc-$Page.LastPlotUtc).TotalSeconds -lt 10) { return }
-    $Page.PlotRevision=$History.Revision; $Page.PlotLimit=$LimitC; $Page.LastPlotUtc=$NowUtc
+    if ($Page.PlotRevision -eq $History.Revision -and $Page.PlotLimit -eq $LimitC -and $Page.PlotCooling -eq $cooling -and ($NowUtc-$Page.LastPlotUtc).TotalSeconds -lt 10) { return }
+    $Page.PlotRevision=$History.Revision; $Page.PlotLimit=$LimitC; $Page.PlotCooling=$cooling; $Page.LastPlotUtc=$NowUtc
     $chart = $Page.Chart
     $chart.SuspendLayout()
     foreach ($series in $chart.Series) { $series.Points.SuspendUpdates() }
     try {
     foreach ($series in $chart.Series) { $series.Points.Clear() }
-    $start = $NowUtc.AddMinutes(-15).ToLocalTime().ToOADate()
+    $start = $NowUtc.AddMinutes(-5).ToLocalTime().ToOADate()
     $end = $NowUtc.ToLocalTime().ToOADate()
     $chart.ChartAreas[0].AxisX.Minimum=$start; $chart.ChartAreas[0].AxisX.Maximum=$end
-    $chart.ChartAreas[0].AxisY.Minimum=0
-    $maximum = ($History.Samples | Where-Object { $null -ne $_.TemperatureC } | Measure-Object TemperatureC -Maximum).Maximum
-    $chart.ChartAreas[0].AxisY.Maximum=[Math]::Max([Math]::Max(100,$LimitC + 10),([double]$maximum + 5))
+    $values=@($LimitC)
+    if ($cooling) {$values += ($LimitC-10)}
+    $values += @($History.Samples | Where-Object {$_.At -ge $NowUtc.AddMinutes(-5) -and $null -ne $_.TemperatureC} | ForEach-Object {$_.TemperatureC})
+    $low=[Math]::Floor((($values | Measure-Object -Minimum).Minimum-2)/5)*5
+    $high=[Math]::Ceiling((($values | Measure-Object -Maximum).Maximum+1)/5)*5
+    if ($high-$low -lt 10) {$low=$high-10}
+    $step=if ($high-$low -le 20) {5} elseif ($high-$low -le 40) {10} else {20}
+    $axis=$chart.ChartAreas[0].AxisY
+    $axis.Minimum=[Math]::Max(0,[Math]::Floor($low/$step)*$step)
+    $axis.Maximum=[Math]::Ceiling($high/$step)*$step; $axis.Interval=$step
+    $chart.Series['Resume'].Enabled=$cooling
     foreach ($entry in @(@('Cutoff',$LimitC),@('Resume',($LimitC - 10)))) {
         $series=$chart.Series[$entry[0]]
         $series.LegendText='{0} {1} °C' -f $entry[0],$entry[1]
-        [void]$series.Points.AddXY($start,[double]$entry[1]); [void]$series.Points.AddXY($end,[double]$entry[1])
+        $first=$series.Points.AddXY($start,[double]$entry[1]); [void]$series.Points.AddXY($end,[double]$entry[1])
+        $series.Points[$first].Label='{0} {1} °C' -f $entry[0],$entry[1]
+        $series.Points[$first].LabelForeColor=$series.Color
+        $series.Points[$first].LabelBackColor=$script:menuColors.Surface
+        $series.Points[$first].SetCustomProperty('LabelStyle','Right')
     }
-    $previous=$null
+    $previous=$null; $latest=$null
     foreach ($sample in $History.Samples) {
-        if ($sample.At -lt $NowUtc.AddMinutes(-15)) { continue }
+        if ($sample.At -lt $NowUtc.AddMinutes(-5)) { continue }
         if ($previous -and ($sample.At - $previous.At).TotalSeconds -gt 20) {
             $gap=$chart.Series['Temperature'].Points.AddXY($previous.At.AddSeconds(10).ToLocalTime().ToOADate(),0)
             $chart.Series['Temperature'].Points[$gap].IsEmpty=$true
         }
         $y = if ($null -eq $sample.TemperatureC) { 0 } else { $sample.TemperatureC }
         $point=$chart.Series['Temperature'].Points.AddXY($sample.At.ToLocalTime().ToOADate(),[double]$y)
-        if ($null -eq $sample.TemperatureC) { $chart.Series['Temperature'].Points[$point].IsEmpty=$true }
+        if ($null -eq $sample.TemperatureC) {$chart.Series['Temperature'].Points[$point].IsEmpty=$true; $latest=$null} else {$latest=$chart.Series['Temperature'].Points[$point]}
         $previous=$sample
     }
+    if ($latest -and $available -and $previous -and ($NowUtc-$previous.At).TotalSeconds -le 15) {
+        $latest.Label='{0:N0} °C' -f $latest.YValues[0]
+        $latest.LabelForeColor=$script:menuColors.Accent
+        $latest.LabelBackColor=$script:menuColors.Surface
+        $latest.MarkerStyle='Circle'; $latest.MarkerSize=6
+        $latest.SetCustomProperty('LabelStyle','Right')
+    }
     foreach ($event in $History.Events) {
-        if ($event.At -lt $NowUtc.AddMinutes(-15)) { continue }
+        if ($event.At -lt $NowUtc.AddMinutes(-5)) { continue }
         $sample=$History.Samples | Where-Object { $_.At -le $event.At -and $null -ne $_.TemperatureC } | Select-Object -Last 1
         $y=if ($sample) { $sample.TemperatureC } elseif ($event.Kind -eq 'Stop') { $LimitC } else { $LimitC - 10 }
         $series=$chart.Series[$(if ($event.Kind -eq 'Stop') { 'Heat stops' } else { 'Heat restarts' })]
@@ -1281,8 +1303,10 @@ function Show-PPMenu {
     $form.ForeColor = $script:menuColors.Text
     $form.AutoScaleDimensions = New-Object Drawing.SizeF(96,96)
     $form.AutoScaleMode = 'Dpi'
-    $form.ClientSize = New-Object Drawing.Size(1180,800)
-    $form.MinimumSize = New-Object Drawing.Size(940,700)
+    $windowHeight=if ($Setup) {800} else {580}
+    $minimumHeight=if ($Setup) {700} else {600}
+    $form.ClientSize = New-Object Drawing.Size(1180,$windowHeight)
+    $form.MinimumSize = New-Object Drawing.Size(940,$minimumHeight)
     $form.Add_HandleCreated({ Set-PPDarkCaption $this })
     $form.Add_Shown({ $this.Activate() })
     $form.SuspendLayout()

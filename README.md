@@ -66,7 +66,7 @@ Exiting waits for the mining controller to finish cleanup before releasing the t
 
 Efficiency is current hashrate divided by the combined power draw of every selected GPU, displayed in **TH/s/W**. It appears in the tray mini-dashboard only while mining with fresh hashrate and valid positive power readings for every selected GPU. This measures GPU efficiency, not total system power or mining profitability.
 
-The **Overview temperature chart** plots the last 15 minutes of the hottest selected GPU temperature, with the configured cutoff and cooling thresholds, confirmed heat-stop/restart markers, and gaps for missing readings. Times are local. The compact chart footer shows only static cutoff and resume thresholds; GPU readiness is already shown above the dashboard. The chart batches redraws when samples change and advances its time window at the sampling cadence. History stays in memory for the current app run; changing the selected GPUs clears the chart.
+The **Overview temperature chart** plots the last five minutes of the hottest selected GPU temperature, with the configured cutoff, the resume threshold while cooling, confirmed heat-stop/restart markers, and gaps for missing readings. Times are local. The compact chart footer identifies the temperature trend or active cooldown; GPU readiness is already shown above the dashboard. The chart batches redraws when samples change and advances its time window at the sampling cadence. History stays in memory for the current app run; changing the selected GPUs clears the chart.
 
 Heat warnings appear within 5 °C of the configured cutoff and when thermal protection blocks mining. With the default 82 °C limit, mining can resume at 72 °C or below, subject to the other mining policies. PearlPilot never sends Windows notification balloons or toasts. Heat warnings remain in Overview and the tray, and are written to the log; available updates appear in Overview.
 
@@ -76,7 +76,9 @@ The **Performance** section shows heat-stop/restart counters only after a heat e
 
 ### Mining chart
 
-The **Mining** chart shows accepted shares from the current miner session over the last 15 minutes. Miner counter resets and missing readings create gaps. It shares the temperature chart's header, plot and footer geometry so both graphs stay aligned when resizing. Earnings, balance figures and pool-account polling are not included.
+The **Mining** chart shows actual hashrate in **TH/s** over the last five minutes. The **Temperature** chart uses a tighter adaptive scale that includes all visible temperatures and the configured cutoff. The cutoff is labeled directly; the resume threshold appears only while thermal protection is cooling the GPU. Both charts mark their latest fresh value and share the same five-minute time axis. Round, adaptive Y-axis ticks follow the visible readings. Hashrate has at least a 10% range to avoid exaggerating tiny fluctuations; genuine recent drops to zero remain visible. Old startup/idle readings age out of the view instead of stretching the scale for 15 minutes. Overview opens in a compact window; resizing or maximizing uses the available height for both plots instead of leaving a blank area beneath them. Missing readings, pauses and miner restarts produce gaps.
+
+Accepted shares remain a session total above the mining chart, with a **five-minute average shares/min** readout underneath. The rate waits for five minutes of continuous valid readings, resets on pauses or miner restarts, and uses an interpolated boundary for irregular polling. It is an estimate between observations. Earnings, balance figures and pool-account polling are not included.
 
 ### Mining-specific GPU power limits
 
@@ -163,6 +165,7 @@ References: [official WildRig releases](https://github.com/andru-kun/wildrig-mul
 | UAC cancelled / tray never appears | Launch `RunPearlPilot.vbs` again and approve administrator permission for the same Windows account. Cancelling leaves the app and worker stopped. |
 | Power limit unsupported or denied | Check the NVIDIA host driver and the supported wattage range. PearlPilot refuses to mine with an enabled cap it cannot apply and verify; clear the wattage field to opt out after any pending restoration succeeds. |
 | Original power restoration failed | Keep `Runtime/gpu-power-recovery.json`. Fix the driver/permission error and retry or relaunch PearlPilot; recovery retries the saved original limits before new mining. |
+| Five-minute share average shows `—` or warming up | Allow five minutes of continuous fresh mining readings. Pauses, stale telemetry and miner restarts reset that window. |
 | Tray efficiency shows `—` | Mining must be active with fresh hashrate and valid positive power data for every selected GPU. Paused mining, unavailable power data and stale readings do not produce an efficiency estimate. |
 | Saved settings cannot be read | Back up and repair `%LOCALAPPDATA%\PearlPilot\config.json`, or move it aside to configure again. Invalid JSON is not silently overwritten. |
 | Exit code 139 during shutdown | This occurred with upstream 0.51.8 in testing. Cleanup is checked separately; an intentional stop does not trigger restart. |
