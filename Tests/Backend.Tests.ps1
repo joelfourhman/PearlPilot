@@ -382,7 +382,7 @@ Test-Case 'Automatic updates wait for fresh idle policy and skip a previously at
     Assert-False (Test-PPAutomaticUpdateDue $intent $state $release '')
 }
 
-Test-Case 'Real worker IPC handles startup, unconfigured intent, stop and stale heartbeat' {
+Test-Case 'Real worker IPC handles lock handoff, startup, stop, stale heartbeat and clean relaunch' {
     $workerRoot=Join-Path $backendOutput 'worker'
     foreach ($directory in @('Runtime','Logs','Backend')) {[void](New-Item -ItemType Directory -Path (Join-Path $workerRoot $directory) -Force)}
     Write-PPJson (Join-Path $workerRoot 'Backend\release-latest.json') (New-TestRelease)
@@ -397,8 +397,21 @@ Test-Case 'Real worker IPC handles startup, unconfigured intent, stop and stale 
     $start.FileName=Get-PPWindowsPowerShellPath
     $start.Arguments=(@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $root 'Core\BackendWorker.ps1'),'-ParentId',[string]$PID,'-ParentStartedUtc',$parent.StartTime.ToUniversalTime().ToString('o'),'-DataRoot',$workerRoot) | ForEach-Object {ConvertTo-PPArgument $_}) -join ' '
     $start.UseShellExecute=$false; $start.CreateNoWindow=$true
+    $identity=Get-PPBackendIdentity $workerRoot
+    $handoff=New-Object Threading.Mutex($true,"Local\PearlPilotBackend-$($identity.Owner)")
+    $held=$true
     $process=[Diagnostics.Process]::Start($start)
     try {
+        $logFile=Join-Path $workerRoot 'Logs\PearlPilot.log'
+        $deadline=[DateTime]::UtcNow.AddSeconds(10)
+        $waiting=$false
+        do {
+            if (Test-Path -LiteralPath $logFile) { $waiting=(Get-Content $logFile -Raw) -match 'Waiting for the previous mining controller' }
+            if (-not $waiting) { Start-Sleep -Milliseconds 100 }
+        } while (-not $waiting -and -not $process.HasExited -and [DateTime]::UtcNow -lt $deadline)
+        Assert-True ($waiting -and -not $process.HasExited) 'New worker exited instead of waiting for the old worker lock.'
+        Assert-False (Test-Path -LiteralPath $statusFile) 'Waiting worker must not publish status before acquiring ownership.'
+        $handoff.ReleaseMutex(); $held=$false
         foreach ($expected in @('NOT_CONFIGURED','STOPPED','PAUSED')) {
             if ($expected -eq 'STOPPED') {$intent.ShouldMine=$false; $intent.Status='Stopped manually'; $intent.UpdatedUtc=[DateTime]::UtcNow.ToString('o'); Write-PPJson $intentFile $intent}
             if ($expected -eq 'PAUSED') {$intent.ShouldMine=$true; $intent.Status='Old permission'; $intent.UpdatedUtc=[DateTime]::UtcNow.AddMinutes(-1).ToString('o'); Write-PPJson $intentFile $intent}
@@ -427,7 +440,32 @@ Test-Case 'Real worker IPC handles startup, unconfigured intent, stop and stale 
             if ($remaining.Count) {Start-Sleep -Milliseconds 100}
         } while ($remaining.Count -and [DateTime]::UtcNow -lt $deadline -and -not $process.HasExited)
         Assert-True ($remaining.Count -eq 0 -and -not $process.HasExited) 'Malformed request blocked worker supervision.'
-    } finally {if (-not $process.HasExited) {$process.Kill();$process.WaitForExit()};$process.Dispose()}
+        foreach ($launch in @(1,2)) {
+            $intent.ShouldMine=$false; $intent.Status='PearlPilot exited'; $intent.UpdatedUtc=[DateTime]::UtcNow.ToString('o')
+            Write-PPJson $intentFile $intent
+            Assert-True ($process.WaitForExit(10000)) 'Worker must exit while its tray parent is still alive.'
+            Assert-True ($process.ExitCode -eq 0) 'Worker shutdown failed.'
+            $snapshot=Read-PPJson $statusFile
+            Assert-True (Test-PPStopAcknowledged $snapshot ([DateTime]::Parse($intent.UpdatedUtc)))
+            Assert-True ($handoff.WaitOne(0)) 'Exited worker kept the backend mutex.'
+            $handoff.ReleaseMutex()
+            if ($launch -eq 1) {
+                $process.Dispose()
+                $intent.Status='Stopped manually'; $intent.UpdatedUtc=[DateTime]::UtcNow.ToString('o'); Write-PPJson $intentFile $intent
+                $process=[Diagnostics.Process]::Start($start)
+                $deadline=[DateTime]::UtcNow.AddSeconds(10)
+                do {
+                    $snapshot=Read-PPJson $statusFile
+                    if (-not (Test-PPStopAcknowledged $snapshot ([DateTime]::Parse($intent.UpdatedUtc)))) { Start-Sleep -Milliseconds 100 }
+                } while (-not (Test-PPStopAcknowledged $snapshot ([DateTime]::Parse($intent.UpdatedUtc))) -and -not $process.HasExited -and [DateTime]::UtcNow -lt $deadline)
+                Assert-True (-not $process.HasExited -and (Test-PPStopAcknowledged $snapshot ([DateTime]::Parse($intent.UpdatedUtc)))) 'Relaunched worker did not become ready.'
+            }
+        }
+    } finally {
+        if ($held) { $handoff.ReleaseMutex() }
+        $handoff.Dispose()
+        if (-not $process.HasExited) {$process.Kill();$process.WaitForExit()};$process.Dispose()
+    }
 }
 
 $originals=& $backendModule {

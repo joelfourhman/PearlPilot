@@ -77,11 +77,11 @@ function Stop-PPManagedMiner {
     if (-not $script:backendWorker) { return }
     $deadline=[DateTime]::UtcNow.AddSeconds(25)
     while ([DateTime]::UtcNow -lt $deadline) {
-        if ($script:backendWorker.HasExited) { throw 'Mining controller stopped unexpectedly. Inspect logs before restarting.' }
         try {
             $snapshot=Read-PPJson $backendStatusPath
             if (Test-PPStopAcknowledged $snapshot $requestedUtc) { return }
         } catch { }
+        if ($script:backendWorker.HasExited) { throw 'Mining controller stopped unexpectedly. Inspect logs before restarting.' }
         Start-Sleep -Milliseconds 100
     }
     throw 'Mining stop has not been confirmed. Check Docker connectivity and controller logs before continuing.'
@@ -345,7 +345,12 @@ try {
     Write-PPLog ('Fatal error: ' + $_.Exception.ToString())
     [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'PearlPilot stopped', 'OK', 'Error')
 } finally {
-    try { Stop-PPManagedMiner -Reason 'PearlPilot exited' } catch { Write-PPLog $_.Exception.Message }
+    try {
+        Stop-PPManagedMiner -Reason 'PearlPilot exited'
+        if ($script:backendWorker -and -not $script:backendWorker.WaitForExit(10000)) {
+            throw 'Mining controller shutdown is still in progress; the next launch will wait for its backend lock.'
+        }
+    } catch { Write-PPLog $_.Exception.Message }
     Stop-PPGpuPoller $gpuPoller
     if ($script:menuWindow) { $script:menuWindow.Form.Dispose() }
     Unregister-Event -SourceIdentifier 'PearlPilot.Session' -ErrorAction SilentlyContinue

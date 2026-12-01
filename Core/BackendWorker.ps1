@@ -5,9 +5,25 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference='Stop'
 Import-Module (Join-Path $PSScriptRoot 'PearlPilot.psm1') -Force
 $identity=Get-PPBackendIdentity $DataRoot
-$created=$false
-$mutex=New-Object Threading.Mutex($true,"Local\PearlPilotBackend-$($identity.Owner)",[ref]$created)
-if (-not $created) { $mutex.Dispose(); exit 1 }
+$mutex=New-Object Threading.Mutex($false,"Local\PearlPilotBackend-$($identity.Owner)")
+$acquired=$false
+$waitingLogged=$false
+$handoffDeadline=[DateTime]::UtcNow.AddSeconds(30)
+while (-not $acquired) {
+    try { $acquired=$mutex.WaitOne(200) }
+    catch [Threading.AbandonedMutexException] { $acquired=$true }
+    if (-not $acquired) {
+        if (-not $waitingLogged) {
+            Write-PPLog -DataRoot $DataRoot -Message 'Waiting for the previous mining controller to finish shutting down.'
+            $waitingLogged=$true
+        }
+        if ([DateTime]::UtcNow -ge $handoffDeadline -or
+            -not (Test-PPOwnedProcess -ProcessId $ParentId -StartedUtc ([DateTime]::Parse($ParentStartedUtc)))) {
+            Write-PPLog -DataRoot $DataRoot -Message 'Mining controller startup could not acquire the backend lock before its deadline or parent exit.'
+            $mutex.Dispose(); exit 1
+        }
+    }
+}
 $runtime=Join-Path $DataRoot 'Runtime'
 $statusPath=Join-Path $runtime 'backend-status.json'
 $intentPath=Join-Path $runtime 'backend-intent.json'
@@ -51,6 +67,9 @@ try {
             $intent=Read-PPJson $intentPath
             $fresh=Test-PPFreshTimestamp $intent.UpdatedUtc
             if (-not $fresh) { $intent.ShouldMine=$false; $intent.Status='Controller heartbeat expired' }
+            # Release the backend lock before the tray process exits, so a quick
+            # relaunch cannot race this worker's final container cleanup.
+            if ($fresh -and -not $intent.ShouldMine -and $intent.Status -eq 'PearlPilot exited') { break }
             $request=$null
             $requests=@(Get-ChildItem -LiteralPath $runtime -Filter 'request-*.json' | Sort-Object Name)
             if ($requests.Count) {

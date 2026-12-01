@@ -55,6 +55,8 @@ The tray popup includes a mini-dashboard with hashrate, hottest selected GPU tem
 
 **Menu** opens on **Overview**. The **Settings** and **Backend** pages pause mining; **Overview**, **Logs** and **History** do not.
 
+Exiting waits for the mining controller to finish cleanup before releasing the tray session. A rapid relaunch can wait up to 30 seconds for the previous controller's backend lock; it does not start a second controller against the same resources.
+
 ### Live statistics and cooling insights
 
 **Overview** shows mining state, pool connection, shares, GPU utilization, power and efficiency. Miner and container uptime use `HH:MM:SS`, with total hours continuing beyond 24. GPU queries run in the background, normally every 10 seconds, so a slow query does not block the tray. Reading ages are displayed; readings older than 15 seconds are stale. Missing or stale GPU temperature data prevents mining.
@@ -139,6 +141,7 @@ References: [official WildRig releases](https://github.com/andru-kun/wildrig-mul
 | Build fails | Open `%LOCALAPPDATA%\PearlPilot\Backend\last-build.log`. Check connectivity to Docker Hub, GitHub and the Ubuntu snapshot, plus Docker disk space. |
 | STARTING persists | Inspect pool/DNS connectivity, payout address, API errors and miner logs. No useful work for 120 seconds triggers bounded recovery. |
 | Repeated failures / ERROR | Correct the cause and choose **Retry**. Recovery backs off and stops after six failures; it never enables a native fallback. |
+| Controller offline / Mine now disabled | Exit and relaunch PearlPilot. Startup waits for any previous controller cleanup. If the controller still exits, inspect `Logs\PearlPilot.log` for startup/lock errors; stale status alone is not proof of an active controller. |
 | Cooling down / telemetry unavailable | Allow a 10 °C cooldown and verify temperatures for every configured GPU. Check reading ages, per-run cooling insights and History. Missing or stale GPU temperatures block mining; application log transitions include policy, GPU temperature and telemetry availability. |
 | Efficiency shows `—` | Mining must be active with fresh hashrate and valid positive power data for every selected GPU. Paused mining, unavailable power data and stale readings do not produce an efficiency estimate. |
 | Saved settings cannot be read | Back up and repair `%LOCALAPPDATA%\PearlPilot\config.json`, or move it aside to configure again. Invalid JSON is not silently overwritten. |
