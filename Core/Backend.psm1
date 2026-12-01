@@ -1,4 +1,5 @@
 ﻿Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'Power.ps1')
 
 function Read-PPJson {
     param([string]$Path)
@@ -68,7 +69,7 @@ function Assert-PPBackendRequest {
     if (-not (Test-PPFreshTimestamp (Get-PPOption $Request 'RequestedUtc' '') 120 $NowUtc)) {
         throw 'Backend request expired or has an invalid timestamp. Submit it again.'
     }
-    if ($Request.Action -eq 'Benchmark' -and ($Intent.ShouldMine -or $Intent.Status -ne 'Backend panel open' -or
+    if ($Request.Action -in @('Benchmark') -and ($Intent.ShouldMine -or $Intent.Status -ne 'Backend panel open' -or
         -not (Get-PPOption $Request 'PanelId' '') -or (Get-PPOption $Request 'PanelId') -cne (Get-PPOption $Intent 'PanelId') -or
         -not (Test-PPFreshTimestamp $Intent.UpdatedUtc 15 $NowUtc))) {
         throw 'Benchmark requires a current, open backend panel with mining paused.'
@@ -691,7 +692,7 @@ function ConvertFrom-PPWildRigApi {
 
 function New-PPControllerState {
     [pscustomobject]@{ State='STOPPED'; Desired=$false; Failures=0; NextAttemptUtc=[DateTime]::MinValue; StartedUtc=$null;
-        LastError=''; Backend=''; LastTelemetry=$null; LastHealthyUtc=$null; Reconciled=$false }
+        LastError=''; Backend=''; LastTelemetry=$null; LastHealthyUtc=$null; Reconciled=$false; PowerStatus='Inactive'; PowerConfiguration='' }
 }
 
 function Invoke-PPBenchmark {
@@ -708,6 +709,8 @@ function Invoke-PPBenchmark {
             $cfg=$Configuration | ConvertTo-Json -Depth 20 | ConvertFrom-Json
             $cfg.PearlHashKernel=$profile.Kernel; $cfg.GpuIntensity=$profile.Intensity
             [void](Get-PPMiningArgv $cfg $Installation.Help)
+            [void](Start-PPMiningPower $DataRoot $cfg)
+            if (& $Cancelled) {throw 'Benchmark cancelled during GPU power preparation.'}
             [void](Start-PPDockerMiner $identity $cfg $Installation)
             $samples=@(); $last=$null
             $end=[DateTime]::UtcNow.AddSeconds($Seconds)
@@ -727,6 +730,7 @@ function Invoke-PPBenchmark {
                 Start-Sleep -Seconds 3
             }
             Stop-PPDockerMiner $identity -Remove
+            Restore-PPMiningPower $DataRoot
             $hash=$null; $power=$null; $efficiency=$null; $rejectRate=$null
             if ($samples.Count) {
                 $hash=($samples | Measure-Object Hashrate -Average).Average; $power=($samples | Measure-Object PowerWatts -Average).Average
@@ -738,14 +742,19 @@ function Invoke-PPBenchmark {
         }
         Write-PPJson (Join-Path $DataRoot 'Backend\benchmark.json') $results
         $results
-    } finally { Stop-PPDockerMiner $identity -Remove }
+    } finally {try {Stop-PPDockerMiner $identity -Remove} finally {Restore-PPMiningPower $DataRoot}}
 }
 
 function Stop-PPControllerMiner {
     param($State, [string]$DataRoot)
-    Stop-PPLegacyMiner $DataRoot
-    if ((Read-PPInstallation $DataRoot) -or (Test-Path -LiteralPath (Join-Path $DataRoot 'Backend\container-used'))) {
-        Stop-PPDockerMiner (Get-PPBackendIdentity $DataRoot)
+    try {
+        Stop-PPLegacyMiner $DataRoot
+        if ((Read-PPInstallation $DataRoot) -or (Test-Path -LiteralPath (Join-Path $DataRoot 'Backend\container-used'))) {
+            Stop-PPDockerMiner (Get-PPBackendIdentity $DataRoot)
+        }
+    } finally {
+        try {Restore-PPMiningPower $DataRoot; $State.PowerStatus='Inactive'}
+        catch {$State.PowerStatus='Restoration failed: '+$_.Exception.Message; throw}
     }
     $State.StartedUtc=$null
     $State.LastHealthyUtc=$null
@@ -753,12 +762,16 @@ function Stop-PPControllerMiner {
 }
 
 function Invoke-PPControllerTick {
-    param($State, $Intent, [string]$DataRoot, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    param($State, $Intent, [string]$DataRoot, [DateTime]$NowUtc=[DateTime]::UtcNow, [scriptblock]$CanStart={ $true })
     $configuration=$Intent.Configuration
     $installation=Read-PPInstallation $DataRoot
     $backend=[string](Get-PPOption $configuration 'Backend' 'Docker')
     if ($backend -eq 'Auto') { $backend='Docker' }
     $State.Desired=[bool]$Intent.ShouldMine
+    $powerConfiguration=Get-PPMiningPowerSignature $configuration
+    if ($State.StartedUtc -and $State.PowerConfiguration -ne $powerConfiguration) {
+        Stop-PPControllerMiner $State $DataRoot
+    }
     # A cold-start daemon outage must obey the same backoff as a mining crash.
     # Otherwise a slow Docker startup can exhaust all retries in a few seconds.
     if (-not $State.Reconciled -and $State.Failures -gt 0) {
@@ -790,6 +803,9 @@ function Invoke-PPControllerTick {
             if (Test-PPOtherMinerRunning -ExecutablePath (Get-PPOption $configuration 'WildRigPath' '') -OwnedProcessId $null) { throw 'A native WildRig process is already running. Stop it before using Docker.' }
             $State.State='STARTING'
             [void](New-Item -ItemType File -Path (Join-Path $DataRoot 'Backend\container-used') -Force)
+            $State.PowerStatus=Start-PPMiningPower $DataRoot $configuration
+            $State.PowerConfiguration=$powerConfiguration
+            if (-not (& $CanStart)) {throw 'Mining policy or settings changed during GPU power preparation; start cancelled.'}
             [void](Start-PPDockerMiner $identity $configuration $installation)
             $State.StartedUtc=$NowUtc
         }
@@ -815,6 +831,7 @@ function Invoke-PPControllerTick {
     } catch {
         $failure=$_.Exception.Message
         try { Stop-PPControllerMiner $State $DataRoot } catch { $failure += ' Cleanup: ' + $_.Exception.Message }
+        $State.PowerStatus='Failed: '+$failure
         # Probationary update failed: restore last proven image for the next tick.
         if ($backend -eq 'Docker' -and $installation -and -not $installation.MiningValidated) {
             $previous=Read-PPInstallation $DataRoot 'previous'
@@ -834,6 +851,7 @@ function Invoke-PPControllerTick {
 function Set-PPRecovery {
     param($State, [string]$ErrorMessage, [DateTime]$NowUtc=[DateTime]::UtcNow)
     $State.Failures++
+    if (Test-PPPowerPermissionRequired $ErrorMessage) {$State.Failures=6} # Retrying cannot obtain an administrator token.
     $State.LastError=$ErrorMessage
     $State.State=if ($ErrorMessage -match 'GPU_UNAVAILABLE|could not select device driver|nvidia-container|CUDA initialization') {'GPU_UNAVAILABLE'} elseif ($ErrorMessage -match 'DOCKER_UNAVAILABLE|connect.*docker|docker.*connect|daemon|pipe') {'DOCKER_UNAVAILABLE'} elseif ($State.Failures -ge 6) {'ERROR'} else {'RECOVERING'}
     $State.NextAttemptUtc=$NowUtc.AddSeconds([Math]::Min(300,5*[Math]::Pow(2,$State.Failures-1)) + (Get-Random -Minimum 0 -Maximum 4))

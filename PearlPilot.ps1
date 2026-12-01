@@ -1,18 +1,37 @@
 ﻿[CmdletBinding()]
-param([switch]$Setup, [switch]$MineNow)
+param([switch]$Setup, [switch]$MineNow, [int]$RestartParentId=0, [string]$RestartParentStartedUtc='', [string]$RestartUserSid='')
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $appRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Import-Module (Join-Path $appRoot 'Core\PearlPilot.psm1') -Force
+if ($RestartParentId -eq 0) {
+    if (Request-PPStartupElevation -AppRoot $appRoot -Setup:$Setup -MineNow:$MineNow) {exit 0}
+}
 try { Initialize-PPTaskbarIdentity } catch { } # Branding failure must not prevent safe supervision.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $appRoot 'Core\Menu.ps1')
 
+if ($RestartParentId -gt 0) {
+    if (-not (Test-PPAdministrator) -or $RestartUserSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+        [void][Windows.Forms.MessageBox]::Show('Restart PearlPilot with administrator permission for the same Windows account. A different account would use different settings.','PearlPilot','OK','Error')
+        exit 1
+    }
+    $deadline=[DateTime]::UtcNow.AddSeconds(45)
+    while (Test-PPOwnedProcess $RestartParentId ([DateTime]::Parse($RestartParentStartedUtc))) {
+        if ([DateTime]::UtcNow -ge $deadline) {throw 'The previous PearlPilot instance has not exited. Exit it before restarting.'}
+        Start-Sleep -Milliseconds 100
+    }
+}
 $dataRoot = Initialize-PPDataRoot
 $iconPath = Join-Path $appRoot 'Assets\PearlPilot.ico'
+$script:isAdministrator=Test-PPAdministrator
 $script:configuration = Get-PPConfiguration
+if ($configuration.StartWithWindows) {
+    try {Enable-PPStartup -AppRoot $appRoot}
+    catch {Write-PPLog ('Sign-in task update failed: '+$_.Exception.Message)}
+}
 $script:exitRequested = $false
 $script:sessionState = Get-PPCurrentSessionState
 $script:lockedSinceUtc = if ($sessionState -eq 'Locked') { [DateTime]::UtcNow } else { $null }
@@ -57,7 +76,7 @@ function Start-PPBackendWorker {
     $start.Arguments=(@($arguments | ForEach-Object { ConvertTo-PPArgument $_ }) -join ' ')
     $start.UseShellExecute=$false; $start.CreateNoWindow=$true
     $script:backendWorker=[Diagnostics.Process]::Start($start)
-    if ($script:manualMining) {
+    if ($script:manualMining -or $RestartParentId -gt 0) {
         Send-PPBackendRequest $dataRoot 'Retry'
     }
 }
@@ -90,6 +109,16 @@ function Stop-PPManagedMiner {
 function Switch-PPMining {
     try {
         $stopRequested = $script:manualMining -or $script:miningRequested
+        if (-not $stopRequested -and -not $script:isAdministrator) {
+            $needsPowerPermission=($null -ne (Get-PPConfiguredMiningWatts $script:configuration)) -or
+                (Test-PPPowerPermissionRequired (Get-PPOption $script:backendStatus 'Error' ''))
+            if ($needsPowerPermission) {
+                # This click authorizes the manual session. Do not persist intent or
+                # start the worker until Windows UAC has approved the new instance.
+                if (Start-PPAdministratorRestart $appRoot -MineNow) {$script:exitRequested=$true}
+                return
+            }
+        }
         $script:manualMining = -not $stopRequested
         $script:userStopped = $stopRequested
         $script:configuration.UserStopped = $script:userStopped
@@ -185,6 +214,13 @@ $retryItem.Add_Click({
         Write-PPLog 'Mining controller retry requested.'
     } catch { Show-PPTrayError -Action 'Retrying mining controller' -Exception $_.Exception }
 })
+$adminItem=Add-PPTrayAction $menu 'Restart as administrator'
+$adminItem.Available=$false
+$adminItem.Add_Click({
+    try {
+        if (Start-PPAdministratorRestart $appRoot) {$script:exitRequested=$true}
+    } catch {Show-PPTrayError -Action 'Restarting as administrator' -Exception $_.Exception}
+})
 [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
 
 $exitItem = Add-PPTrayAction $menu 'Exit PearlPilot'
@@ -202,6 +238,7 @@ try {
         -InputObject ([Microsoft.Win32.SystemEvents]) `
         -EventName PowerModeChanged `
         -SourceIdentifier 'PearlPilot.Power' | Out-Null
+    Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName SessionEnding -SourceIdentifier 'PearlPilot.Ending' | Out-Null
     Write-PPLog 'PearlPilot started.'
     if ($manualMining) { Write-PPLog 'Manual mining enabled at launch.' }
 
@@ -239,6 +276,11 @@ try {
             Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction SilentlyContinue
         }
 
+        if (@(Get-Event -SourceIdentifier 'PearlPilot.Ending' -ErrorAction SilentlyContinue).Count) {
+            $script:exitRequested=$true
+            Stop-PPManagedMiner -Reason 'Windows session ending'
+            break
+        }
         $now = [DateTime]::UtcNow
         if (($now-$script:lastLoopUtc).TotalSeconds -gt 20) {
             $script:sessionState='Unknown'; $script:lockedSinceUtc=$null
@@ -322,6 +364,7 @@ try {
         $tray.Status.ForeColor = $script:menuColors[$tone]
         if ($detailsItem.Available -ne $status.HasIssue) { $detailsItem.Available = $status.HasIssue }
         if ($retryItem.Available -ne $status.CanRetry) { $retryItem.Available = $status.CanRetry }
+        $adminItem.Available=(-not $script:isAdministrator) -and (($null -ne (Get-PPConfiguredMiningWatts $configuration)) -or (Test-PPPowerPermissionRequired (Get-PPOption $script:backendStatus 'Error' '')))
         $automaticItem.Text = if ($automaticItem.Checked) { 'Automatic mining · On' } else { 'Automatic mining · Off' }
         $miningAction = if ($manualMining -or $script:miningRequested) { 'Stop mining' } else { 'Mine now' }
         Set-PPMenuText $mineNowItem $miningAction
@@ -353,6 +396,7 @@ try {
     if ($script:menuWindow) { $script:menuWindow.Form.Dispose() }
     Unregister-Event -SourceIdentifier 'PearlPilot.Session' -ErrorAction SilentlyContinue
     Unregister-Event -SourceIdentifier 'PearlPilot.Power' -ErrorAction SilentlyContinue
+    Unregister-Event -SourceIdentifier 'PearlPilot.Ending' -ErrorAction SilentlyContinue
     $notify.Visible = $false
     $notify.Dispose()
     $menu.Dispose()

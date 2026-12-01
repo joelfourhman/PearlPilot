@@ -4,7 +4,7 @@
 
 PearlPilot is a Windows tray app that builds and manages **Linux WildRig inside Docker**. It handles your payout address, mining policy, temperature protection, live statistics, updates and recovery. No Windows miner, private keys or manual Docker commands are required.
 
-[Get started](#get-started) · [Everyday use](#everyday-use) · [Updates](#updates-and-rollback) · [Security](#security-model) · [Troubleshooting](#troubleshooting) · [Development](#development)
+[Get started](#get-started) · [Everyday use](#everyday-use) · [GPU power](#mining-specific-gpu-power-limits) · [Updates](#updates-and-rollback) · [Security](#security-model) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 ## Get started
 
@@ -22,7 +22,7 @@ Docker GPU passthrough requires WSL2. If it is not already working, follow [Dock
 
 ### Clone, install, enter your address
 
-Run these commands in a regular, non-administrator PowerShell window:
+Run these commands in a regular PowerShell window. The tray app will request administrator permission when it launches:
 
 ```powershell
 git clone https://github.com/joelfourhman/PearlPilot.git
@@ -30,18 +30,19 @@ cd PearlPilot
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1
 ```
 
-The installer checks prerequisites, verifies and downloads the latest official stable Linux WildRig release, builds the image, validates GPU/CUDA access, and opens **Menu → Settings**. The first build can take several minutes.
+The installer checks prerequisites, verifies and downloads the latest official stable Linux WildRig release, builds the image, validates GPU/CUDA access, and opens first-run settings after Windows administrator approval. The first build can take several minutes.
 
 1. Enter your public payout address. Confirm your worker name and GPU index; the defaults suit a single GPU.
-2. Choose automatic mining and sign-in startup if wanted, then **Save**.
+2. Choose automatic mining and sign-in startup if wanted. Optionally enter a mining GPU power limit in watts; blank leaves power limiting off. Then **Save**.
 3. Choose **Mine now** on **Overview** or in the tray menu, or let the automatic policy wait until Windows has been locked for three minutes.
-
 
 Existing installations keep their wallet, worker, policy and other preferences. **Exit a running PearlPilot before using `Install.ps1`**; the installer refuses to compete with its worker. You can also update through the tray as described below.
 
 ## Everyday use
 
 Double-click **`RunPearlPilot.vbs`** to start the app without a console window. If you enabled sign-in startup, PearlPilot starts automatically for your Windows account.
+
+Every unelevated launch requests administrator permission through Windows UAC, including sign-in startup. Approve with the **same Windows account** to keep using your settings. Cancelling exits before the tray or mining worker starts. Already elevated launches continue directly. The existing startup task runs with limited privileges and goes through this prompt; it does not bypass approval with a highest-privilege task.
 
 PearlPilot's windows use the pearl icon and their own taskbar identity, separate from ordinary PowerShell windows. Relaunch the app after upgrading to apply taskbar branding changes.
 
@@ -63,7 +64,7 @@ Exiting waits for the mining controller to finish cleanup before releasing the t
 
 **Mining Overview** shows mining state, pool connection, shares, GPU utilization, and power. Status labels are stable: healthy idle components show **Ready** in green, an active miner shows **Mining**, and stale readings or faults show warnings. Readings older than 15 seconds are stale. GPU queries run in the background, normally every 10 seconds, so a slow query does not block the tray. Missing or stale GPU temperature data prevents mining.
 
-Efficiency is current hashrate divided by the combined power draw of every selected GPU, displayed in **TH/W**. It appears in the tray mini-dashboard only while mining with fresh hashrate and valid positive power readings for every selected GPU. This measures GPU efficiency, not total system power or mining profitability.
+Efficiency is current hashrate divided by the combined power draw of every selected GPU, displayed in **TH/s/W**. It appears in the tray mini-dashboard only while mining with fresh hashrate and valid positive power readings for every selected GPU. This measures GPU efficiency, not total system power or mining profitability.
 
 The **Overview temperature chart** plots the last 15 minutes of the hottest selected GPU temperature, with the configured cutoff and cooling thresholds, confirmed heat-stop/restart markers, and gaps for missing readings. Times are local. The compact chart footer shows only static cutoff and resume thresholds; GPU readiness is already shown above the dashboard. The chart batches redraws when samples change and advances its time window at the sampling cadence. History stays in memory for the current app run; changing the selected GPUs clears the chart.
 
@@ -76,6 +77,16 @@ The **Performance** section shows heat-stop/restart counters only after a heat e
 ### Mining chart
 
 The **Mining** chart shows accepted shares from the current miner session over the last 15 minutes. Miner counter resets and missing readings create gaps. It shares the temperature chart's header, plot and footer geometry so both graphs stay aligned when resizing. Earnings, balance figures and pool-account polling are not included.
+
+### Mining-specific GPU power limits
+
+In **Settings & Activity → Preferences**, enter one **Mining GPU power limit (watts)**, such as `450`. Leave it blank to disable power limiting. This value applies to all selected mining GPUs and must fit each GPU's supported range and original limit. Existing settings and thermal cutoffs (including a saved 84 °C limit) are preserved.
+
+PearlPilot reads the **current** limit immediately before each mining session, durably records it by GPU UUID in `Runtime/gpu-power-recovery.json`, applies the mining limits, and verifies readback before starting WildRig. For an RTX 5090 already set to 575W, choose 450W to mine at that cap and return to the captured 575W afterward. Neither value is a default for other hardware. Limits above the captured original are rejected.
+
+All normal stop paths restore and verify the captured limits: activity/unlock, manual stop, heat protection, miner failure, worker exit, and Windows session ending. Benchmarks use the same capture/restore transaction. A killed worker or interrupted shutdown may prevent immediate restoration; the next worker startup stops any inherited miner and restores the journal before accepting mining or maintenance requests. Failed restorations remain in the journal and block new mining. Do not delete this file while recovery is pending. Uninstall also restores power before it can delete user data. While inactive, PearlPilot only retries an outstanding restoration; it never enforces a mining limit.
+
+NVML is preferred, with `nvidia-smi` fallback. [NVIDIA documents](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceCommands.html) that power-limit writes require administrator permission and hardware/driver support. PearlPilot uses the existing hidden worker and backend mutex. No Windows service is installed. If an enabled power change is unsupported, denied, or fails readback, mining stays stopped and the UI/log reports the error. Disabling the option permits ordinary mining after any outstanding restoration succeeds.
 
 ### Logs
 
@@ -98,6 +109,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\PearlPilot.ps1 -MineNo
 | Pool | `pool.pearlhash.xyz:9000`; accepts `host:port`, `stratum+tcp://host:port` or `stratum+ssl://host:port` |
 | Worker | `pearlpilot`; 1–32 letters, numbers, dots, underscores or hyphens |
 | GPU index | `0`; use comma-separated indices for multiple GPUs |
+| Mining GPU power limit | Blank/off; one wattage cap for all selected GPUs, applied only while mining and restored afterward |
 | Wait after lock | 3 minutes; adjustable from 0–60 |
 | Stop temperature | 82 °C; mining resumes after cooling by 10 °C; adjustable from 50–95 °C |
 | Unlocked idle minutes | `0` disables idle mining; 1–120 allows mining after that much inactivity |
@@ -105,7 +117,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\PearlPilot.ps1 -MineNo
 | Auto-update WildRig when idle | Off by default. Installs new stable releases when mining is idle; update discovery is always automatic |
 | PearlHash kernel / intensity | Kernel `2`, intensity automatic; blank uses WildRig's default; explicit intensity accepts 1–64 |
 
-Unlocking or activity stops automatic lock/idle mining. Manual mode overrides ordinary activity, while **temperature, missing telemetry, configured game processes and suspend stop both modes**. Every selected GPU must report a temperature. PearlPilot does not change clocks, voltage, fan settings or power limits.
+Unlocking or activity stops automatic lock/idle mining. Manual mode overrides ordinary activity, while **temperature, missing telemetry, configured game processes and suspend stop both modes**. Every selected GPU must report a temperature. PearlPilot does not change clocks, voltage or fan settings. GPU power limits change only when you set a mining limit.
 
 `MINING` means the container is running, doing recent positive work and connected to the pool. `STARTING` alone is not success. Share counters are reported separately, and a new image stays on functional probation until an accepted share arrives. Unknown or unavailable statistics remain unavailable; the 60-second average needs sufficient uptime.
 
@@ -148,6 +160,9 @@ References: [official WildRig releases](https://github.com/andru-kun/wildrig-mul
 | Repeated failures / ERROR | Correct the cause and choose **Retry**. Recovery backs off and stops after six failures; it never enables a native fallback. |
 | Controller offline / Mine now disabled | Exit and relaunch PearlPilot. Startup waits for any previous controller cleanup. If the controller still exits, inspect `Logs\PearlPilot.log` for startup/lock errors; stale status alone is not proof of an active controller. |
 | Cooling down / telemetry unavailable | Allow a 10 °C cooldown and verify temperatures for every configured GPU. Check GPU readiness, heat warnings and the temperature chart. Missing or stale GPU temperatures block mining; application log transitions include policy, GPU temperature and telemetry availability. |
+| UAC cancelled / tray never appears | Launch `RunPearlPilot.vbs` again and approve administrator permission for the same Windows account. Cancelling leaves the app and worker stopped. |
+| Power limit unsupported or denied | Check the NVIDIA host driver and the supported wattage range. PearlPilot refuses to mine with an enabled cap it cannot apply and verify; clear the wattage field to opt out after any pending restoration succeeds. |
+| Original power restoration failed | Keep `Runtime/gpu-power-recovery.json`. Fix the driver/permission error and retry or relaunch PearlPilot; recovery retries the saved original limits before new mining. |
 | Tray efficiency shows `—` | Mining must be active with fresh hashrate and valid positive power data for every selected GPU. Paused mining, unavailable power data and stale readings do not produce an efficiency estimate. |
 | Saved settings cannot be read | Back up and repair `%LOCALAPPDATA%\PearlPilot\config.json`, or move it aside to configure again. Invalid JSON is not silently overwritten. |
 | Exit code 139 during shutdown | This occurred with upstream 0.51.8 in testing. Cleanup is checked separately; an intentional stop does not trigger restart. |
@@ -174,13 +189,19 @@ For a completely separate, empty installation cache, use `Install.ps1 -NoLaunch 
 
 The mining smoke test requires positive work, GPU activity, a connected pool, an accepted share and confirmed cleanup. A short session may find no share and correctly remain unvalidated. Tests do not establish long-term stability or physical lock/sleep/sign-in behavior.
 
+Power tests simulate driver writes and Docker operations, including multi-GPU restoration, forced process termination, permission failures and thermal cutoff. UAC launch and cancellation paths are mocked; CI does not approve Windows prompts or change GPU power limits.
+
 The regular suite also covers scrollbar overflow and resizing, duration formatting, log clearing and scroll position, background GPU polling, stale readings, efficiency, chart rendering and thermal statistics using simulated samples. It does not start mining or deliberately heat the GPU. Test output and UI previews stay under the ignored `Tests/.test-output/` directory. Charts use the Windows .NET Framework chart control; no external chart package is required.
 
 | Path | Purpose |
 | --- | --- |
 | `Install.ps1`, `RunPearlPilot.vbs`, `Uninstall.ps1` | Install/update, hidden launch and removal |
 | `PearlPilot.ps1` | Tray lifecycle, background polling coordination, thermal tracking and host mining policy |
-| `Core/` | Configuration, telemetry and thermal helpers, Windows Forms UI (`Menu.ps1` and `Dashboard.ps1`), backend worker and Docker build files |
+| `Core/PearlPilot.psm1` | Configuration, telemetry/thermal history, administrator startup and Windows integration |
+| `Core/Power.ps1`, `Core/NvmlPower.cs` | NVML/SMI power access and durable restoration |
+| `Core/Backend.psm1`, `Core/BackendWorker.ps1` | Serialized Docker supervision, benchmark execution and worker IPC |
+| `Core/Menu.ps1`, `Core/Dashboard.ps1` | Windows Forms shell, settings, charts and tuning results |
+| `Core/Docker/` | Pinned miner image, CUDA probe and container lease supervisor |
 | `Assets/` | Windows tray and desktop shortcut icon |
 | `Tests/` | Regression fixtures, project checks and opt-in hardware smoke test |
 

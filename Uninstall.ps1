@@ -22,11 +22,18 @@ Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction Sil
     ForEach-Object {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}
 Start-Sleep -Milliseconds 250
 
-Stop-PPLegacyMiner $dataRoot
-
-if ((Read-PPInstallation $dataRoot) -or (Test-Path -LiteralPath (Join-Path $dataRoot 'Backend\container-used'))) {
-    Stop-PPDockerMiner (Get-PPBackendIdentity $dataRoot) -Remove
-}
+$identity=Get-PPBackendIdentity $dataRoot
+$mutex=New-Object Threading.Mutex($false,"Local\PearlPilotBackend-$($identity.Owner)")
+$acquired=$false
+try {
+    try {$acquired=$mutex.WaitOne(30000)} catch [Threading.AbandonedMutexException] {$acquired=$true}
+    if (-not $acquired) {throw 'Mining controller is still shutting down. Retry uninstall after it releases the backend lock.'}
+    try {
+        Stop-PPLegacyMiner $dataRoot
+        if ((Read-PPInstallation $dataRoot) -or (Test-Path -LiteralPath (Join-Path $dataRoot 'Backend\container-used'))) {
+            Stop-PPDockerMiner $identity -Remove
+        }
+    } finally {Restore-PPMiningPower $dataRoot}
 
 if ($DeleteUserData) {
     $expected = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PearlPilot'))
@@ -36,3 +43,4 @@ if ($DeleteUserData) {
 }
 
 Write-Host 'PearlPilot startup and owned processes removed.'
+} finally {if ($acquired) {$mutex.ReleaseMutex()};$mutex.Dispose()}

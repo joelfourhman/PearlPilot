@@ -69,6 +69,7 @@ function Get-PPConfiguration {
         PoolUrl = 'pool.pearlhash.xyz:9000'
         PearlHashKernel = '2'
         GpuIntensity = ''
+        MiningPowerLimitWatts = $null
         UserStopped = $false
     }
 
@@ -79,6 +80,16 @@ function Get-PPConfiguration {
                 $configuration | Add-Member NoteProperty $property $saved.$property -Force
             }
         } catch { throw "Cannot read saved settings at $configPath. Repair or restore this file before starting PearlPilot. $($_.Exception.Message)" }
+    }
+
+    # Migrate the earlier power controls to a single wattage; preserve the lowest
+    # enabled limit rather than increasing any previously configured mining cap.
+    if ($null -eq $configuration.MiningPowerLimitWatts -and (Get-PPOption $configuration 'MiningPowerEnabled' $false)) {
+        $limits=@(Get-PPOption $configuration 'MiningPowerLimits' @())
+        if ($limits.Count) {$configuration.MiningPowerLimitWatts=($limits | Measure-Object Watts -Minimum).Minimum}
+    }
+    foreach ($obsolete in @('MiningPowerEnabled','MiningPowerLimits','ElectricityRatePerKWh','MiningHoursPerDay')) {
+        $configuration.PSObject.Properties.Remove($obsolete)
     }
 
     # Migrate legacy Native/Auto preferences to the isolated backend. Preserve the
@@ -145,6 +156,7 @@ function Test-PPConfiguration {
         if ($Configuration.GamingProcesses -and $Configuration.GamingProcesses -notmatch '^[A-Za-z0-9_. -]+(,[A-Za-z0-9_. -]+)*$') { $errors += 'Gaming processes must be comma-separated process names.' }
         try { [void](Get-PPMiningArgv $Configuration) } catch { $errors += $_.Exception.Message }
     }
+    try {[void](Get-PPConfiguredMiningWatts $Configuration)} catch {$errors += $_.Exception.Message}
     if (-not $AllowMissingTelemetry -and -not (Find-PPNvidiaSmi)) {
         $errors += 'nvidia-smi.exe was not found; thermal safety cannot be enforced.'
     }
@@ -530,6 +542,50 @@ function Test-PPGamingProcess {
     $false
 }
 
+function Test-PPAdministrator {
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal=New-Object Security.Principal.WindowsPrincipal($identity)
+        $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally {$identity.Dispose()}
+}
+
+function Get-PPAdministratorLaunch {
+    param([Parameter(Mandatory=$true)][string]$AppRoot, [switch]$MineNow, [switch]$Setup)
+    $scriptPath=Join-Path $AppRoot 'PearlPilot.ps1'
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {throw 'PearlPilot.ps1 is missing.'}
+    $parent=Get-Process -Id $PID
+    $arguments=@('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$scriptPath,
+        '-RestartParentId',[string]$PID,'-RestartParentStartedUtc',$parent.StartTime.ToUniversalTime().ToString('o'),
+        '-RestartUserSid',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    if ($MineNow) {$arguments += '-MineNow'}
+    if ($Setup) {$arguments += '-Setup'}
+    [pscustomobject]@{FilePath=Get-PPWindowsPowerShellPath;Arguments=(@($arguments | ForEach-Object {ConvertTo-PPArgument $_}) -join ' ')}
+}
+
+function Start-PPAdministratorRestart {
+    param([Parameter(Mandatory=$true)][string]$AppRoot, [switch]$MineNow, [switch]$Setup)
+    $launch=Get-PPAdministratorLaunch $AppRoot -MineNow:$MineNow -Setup:$Setup
+    try {
+        $process=Start-Process -FilePath $launch.FilePath -ArgumentList $launch.Arguments -Verb RunAs -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if (-not $process) {throw 'Windows did not start the administrator instance.'}
+        $process.Dispose()
+        $true
+    } catch [ComponentModel.Win32Exception] {
+        if ($_.Exception.NativeErrorCode -eq 1223) {return $false} # UAC cancelled; retain the current instance.
+        throw
+    }
+}
+
+function Request-PPStartupElevation {
+    param([Parameter(Mandatory=$true)][string]$AppRoot, [switch]$Setup, [switch]$MineNow)
+    if (Test-PPAdministrator) {return $false}
+    [void](Start-PPAdministratorRestart $AppRoot -Setup:$Setup -MineNow:$MineNow)
+    # Both approval and cancellation end the unelevated bootstrap. No tray,
+    # worker, settings writes, or mining may start without administrator approval.
+    $true
+}
+
 function Get-PPStartupTaskName {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -replace '[^A-Za-z0-9-]', '-'
     "PearlPilot-$sid"
@@ -546,7 +602,10 @@ function Enable-PPStartup {
     $arguments = ConvertTo-PPArgument $launcherPath
     $action = New-ScheduledTaskAction -Execute (Get-PPWindowsScriptHostPath) -Argument $arguments -WorkingDirectory $AppRoot
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-    $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
+    # Go through the normal UAC bootstrap at sign-in too; do not bypass the
+    # requested prompt with a highest-privilege scheduled task.
+    $runLevel='Limited'
+    $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel $runLevel
     $settings = New-ScheduledTaskSettingsSet `
         -MultipleInstances IgnoreNew `
         -ExecutionTimeLimit ([TimeSpan]::Zero) `

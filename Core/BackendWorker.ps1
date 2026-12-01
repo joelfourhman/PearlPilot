@@ -58,11 +58,18 @@ function Publish-Status {
         Desired=$state.Desired; Error=$state.LastError; Failures=$state.Failures; NextAttemptUtc=$state.NextAttemptUtc.ToString('o');
         IntentUpdatedUtc=(Get-PPOption $intent 'UpdatedUtc');
         PolicyStatus=$policy; TemperatureC=(Get-PPOption $intent 'TemperatureC'); TelemetryAvailable=(Get-PPOption $intent 'TelemetryAvailable');
-        Telemetry=$state.LastTelemetry; Installed=$installed; Available=$available; Operation=$operation; Diagnostics=$diagnostics })
+        PowerStatus=$state.PowerStatus; Telemetry=$state.LastTelemetry; Installed=$installed; Available=$available; Operation=$operation; Diagnostics=$diagnostics })
 }
+$powerStartupReady=$false
 try {
     while (Test-PPOwnedProcess -ProcessId $ParentId -StartedUtc ([DateTime]::Parse($ParentStartedUtc))) {
         try {
+            if (-not $powerStartupReady) {
+                # Recover before requests, backoff, or accepting mining intent.
+                if (Test-Path -LiteralPath (Join-Path $DataRoot 'Runtime\gpu-power-recovery.json')) {Write-PPPowerEvent $DataRoot 'GPU power crash recovery: stopping inherited miner and restoring original limits.'}
+                try {Stop-PPControllerMiner $state $DataRoot} finally {Restore-PPMiningPower $DataRoot -Recovery}
+                $powerStartupReady=$true
+            }
             if (-not (Test-Path -LiteralPath $intentPath)) { Start-Sleep -Milliseconds 200; continue }
             $intent=Read-PPJson $intentPath
             $fresh=Test-PPFreshTimestamp $intent.UpdatedUtc
@@ -148,10 +155,18 @@ try {
                 # Never act on pre-operation policy/configuration after a long build.
                 continue
             }
-            $state=Invoke-PPControllerTick $state $intent $DataRoot
+            $expectedPowerSignature=Get-PPMiningPowerSignature $intent.Configuration
+            $state=Invoke-PPControllerTick $state $intent $DataRoot -CanStart {
+                $current=Read-PPJson $intentPath
+                (Test-PPOwnedProcess -ProcessId $ParentId -StartedUtc ([DateTime]::Parse($ParentStartedUtc))) -and
+                    (Test-PPFreshTimestamp $current.UpdatedUtc) -and $current.ShouldMine -and
+                    (Get-PPMiningPowerSignature $current.Configuration) -eq $expectedPowerSignature
+            }
             Publish-Status
         } catch {
-            Set-PPRecovery $state $_.Exception.Message
+            $failure=$_.Exception.Message
+            try {Stop-PPControllerMiner $state $DataRoot} catch {$failure+=' Cleanup: '+$_.Exception.Message}
+            Set-PPRecovery $state $failure
             try { Publish-Status } catch { }
         }
         Start-Sleep -Seconds 2

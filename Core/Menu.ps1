@@ -170,7 +170,7 @@ function Update-PPTrayDashboard {
     Set-PPMenuText $Tray.Metrics.Hashrate $(if ($null -ne $rate) { '{0:N1} TH/s' -f ($rate / 1e12) } else { '—' })
     Set-PPMenuText $Tray.Metrics.Temperature $(if ($null -ne $temperature) { '{0:N0} °C' -f $temperature } else { '—' })
     Set-PPMenuText $Tray.Metrics.Power $(if ($null -ne $power) { '{0:N0} W' -f $power } else { '—' })
-    Set-PPMenuText $Tray.Metrics.Efficiency $(if ($efficiency) { '{0:N2} TH/W' -f ($efficiency.HashesPerWatt / 1e12) } else { '—' })
+    Set-PPMenuText $Tray.Metrics.Efficiency $(if ($efficiency) { '{0:N2} TH/s/W' -f ($efficiency.HashesPerWatt / 1e12) } else { '—' })
     $Tray.Metrics.Hashrate.ForeColor=$script:menuColors[$(if ($null -ne $rate) { 'Accent' } else { 'RailMuted' })]
     $Tray.Metrics.Temperature.ForeColor=$script:menuColors[$(if ($gpuFresh -and (Get-PPOption $ThermalState 'Warning') -in @('Cooling','NearLimit')) { 'Warning' } elseif ($gpuFresh) { 'RailText' } else { 'RailMuted' })]
 }
@@ -215,6 +215,7 @@ function Get-PPTrayStatus {
         'Gaming / configured GPU application active' { 'GPU application active' }
         default { $Policy }
     }
+    if (Test-PPPowerPermissionRequired (Get-PPOption $Snapshot 'Error' '')) {$title='GPU power needs permission';$hint='Tray: Restart as administrator'}
     if ($WorkerExited) { $hint = 'Restart PearlPilot' }
     $rate = Get-PPOption (Get-PPOption $Snapshot 'Telemetry') 'Hashrate'
     if ($state -eq 'MINING' -and $null -ne $rate) { $hint = '{0:N1} TH/s' -f ($rate / 1e12) }
@@ -537,7 +538,9 @@ function Update-PPStatisticsPage {
     $Page.Session.PoolConnected.ForeColor=$script:menuColors[$(if ($pool -eq $true) { 'Accent' } elseif ($pool -eq $false) { 'Warning' } else { 'Muted' })]
     $session = @()
     if ($telemetry -and $telemetry.RecentErrors) { $session += @('','Recent miner messages') + $telemetry.RecentErrors }
-    if ($Snapshot -and $Snapshot.Error) { $session += $Snapshot.Error }
+    if ($Snapshot -and $Snapshot.Error) {
+        $session += if (Test-PPPowerPermissionRequired $Snapshot.Error) {'GPU power limit needs administrator permission. Tray: Restart as administrator.'} else {$Snapshot.Error}
+    }
     if ($UnavailableStatus -like 'ERROR:*') { $session += $UnavailableStatus }
     $Page.SessionNotes.ForeColor=$script:menuColors.Warning
     Set-PPMenuText $Page.SessionNotes ($session -join "`r`n")
@@ -728,7 +731,7 @@ function Add-PPSettingsPage {
     $columns.Dock = 'Top'
     $columns.Height = 468
     $scroll.Controls.Add($columns)
-    $left = New-PPMenuGrid 1 @(204,155,0)
+    $left = New-PPMenuGrid 1 @(204,264)
     $right = New-PPMenuGrid 1 @(302,166)
     $left.Margin = New-Object Windows.Forms.Padding(0,0,5,0)
     $right.Margin = New-Object Windows.Forms.Padding(5,0,0,0)
@@ -739,9 +742,10 @@ function Add-PPSettingsPage {
         @{ Title='Payout & pool'; Column=$left; Row=0; Fields=@(
             @('Wallet','Public PRL wallet'), @('PoolUrl','Pool endpoint'), @('WorkerName','Worker name')
         ) },
-        @{ Title='WildRig'; Column=$left; Row=1; Fields=@(
+        @{ Title='WildRig'; Column=$left; Row=1; Help='Power limit applies only while mining; original limit is restored on stop.'; Fields=@(
             @('PearlHashKernel','PearlHash kernel (blank for auto)'),
-            @('GpuIntensity','Intensity (blank for auto)')
+            @('GpuIntensity','Intensity (blank for auto)'),
+            @('MiningPowerLimitWatts','GPU power limit (watts; blank to disable)')
         ) },
         @{ Title='Mining policy'; Column=$right; Row=0; Fields=@(
             @('GpuList','GPU index'), @('LockDelayMinutes','Start after lock (minutes)'),
@@ -752,10 +756,12 @@ function Add-PPSettingsPage {
     $fields = @{}
     $fieldValues = @()
     foreach ($group in $groups) {
-        $card = New-PPMenuGrid 1 @(30,0)
+        $cardRows=if ($group.ContainsKey('Help')) {@(30,0,30)} else {@(30,0)}
+        $card = New-PPMenuGrid 1 $cardRows
         $card.BackColor = $script:menuColors.Surface
         $card.Padding = New-Object Windows.Forms.Padding(14,10,14,10)
         $card.Margin = New-Object Windows.Forms.Padding(0,0,0,10)
+        if ($group.Title -eq 'WildRig') {$card.Margin=New-Object Windows.Forms.Padding(0)}
         $title = New-PPMenuLabel $group.Title 12 'Text' -Bold
         $title.Dock = 'Fill'
         $card.Controls.Add($title,0,0)
@@ -779,6 +785,11 @@ function Add-PPSettingsPage {
             $field.Controls.Add($box,0,1)
             $fieldGrid.Controls.Add($field,0,$row++)
             $fields[$entry[0]] = $box
+        }
+        if ($group.ContainsKey('Help')) {
+            $help=New-PPMenuLabel $group.Help 9 'Muted'
+            $help.Dock='Fill'
+            $card.Controls.Add($help,0,2)
         }
         $group.Column.Controls.Add($card,0,$group.Row)
     }
@@ -959,7 +970,7 @@ function Update-PPBackendPage {
             foreach ($result in $results) {
                 $rate = if ($null -ne $result.AverageHashrate) { '{0:N1} TH/s' -f ($result.AverageHashrate / 1e12) } else { 'Hashrate unavailable' }
                 $power = if ($null -ne $result.AveragePowerWatts) { '   •   {0:N0} W' -f $result.AveragePowerWatts } else { '' }
-                $efficiency = if ($null -ne $result.HashesPerWatt) { '   •   {0:N2} TH/W' -f ($result.HashesPerWatt / 1e12) } else { '' }
+                $efficiency = if ($null -ne $result.HashesPerWatt) { '   •   {0:N2} TH/s/W' -f ($result.HashesPerWatt / 1e12) } else { '' }
                 $lines += "$($result.Profile)    $rate$power$efficiency"
                 $stability = if ($result.Stable) { 'Stable' } else { 'Insufficient stable samples' }
                 $lines += '{0} seconds   •   {1} samples   •   {2} accepted shares   •   {3}' -f $result.Seconds,$result.Samples,$result.Accepted,$stability

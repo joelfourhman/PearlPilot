@@ -130,7 +130,7 @@ Test-Case 'Overview readouts never scroll while diagnostic output scrolls on ove
         Update-PPStatisticsPage $stats $snapshot $gpu 'Mining' '' -ThermalState $heat -NowUtc $now.AddSeconds(16)
         Assert-True ($stats.GpuStatus.Text -eq 'GPU: Stale' -and $stats.MinerStatus.Text -eq 'Miner: Stale')
         Assert-True ($stats.Temperature.Value.Text -eq '—' -and $stats.Hashrate.Value.Text -eq '—')
-        Assert-True ($stats.GpuPower.Text -notmatch 'TH/W')
+        Assert-True ($stats.GpuPower.Text -notmatch 'TH/s/W')
         # Give the two read-only information controls a standalone visible host
         # for their overflow/resizing checks, independently of dashboard geometry.
         $dashboardRoot=$stats.Body
@@ -388,7 +388,7 @@ Test-Case 'Tray mini-dashboard renders fresh metrics and hides stale or partial 
         $heat.Warning='NearLimit'
         Update-PPTrayDashboard $tray $backend $gpu $heat $now
         Assert-True ($tray.Metrics.Hashrate.Text -eq '400.0 TH/s' -and $tray.Metrics.Temperature.Text -eq '80 °C')
-        Assert-True ($tray.Metrics.Power.Text -eq '250 W' -and $tray.Metrics.Efficiency.Text -eq '1.60 TH/W')
+        Assert-True ($tray.Metrics.Power.Text -eq '250 W' -and $tray.Metrics.Efficiency.Text -eq '1.60 TH/s/W')
         Assert-True ($tray.Metrics.Temperature.ForeColor -eq $script:menuColors.Warning)
         $header=$tray.Status.Parent
         foreach ($metric in $tray.Metrics.Values) {
