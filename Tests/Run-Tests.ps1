@@ -223,5 +223,8 @@ Test-Case 'Uninstall WhatIf previews deletion without touching the running appli
 
 Write-Host ''
 . (Join-Path $testRoot 'Backend.Tests.ps1')
+. (Join-Path $testRoot 'Menu.Tests.ps1')
+. (Join-Path $testRoot 'Thermal.Tests.ps1')
+. (Join-Path $testRoot 'Telemetry.Tests.ps1')
 Write-Host "Result: $passed passed, $failed failed"
 if ($failed -gt 0) { exit 1 }

@@ -146,6 +146,67 @@ function Get-PPCurrentSessionState {
     'Unknown'
 }
 
+function New-PPThermalState {
+    # Per tray-process run, deliberately independent of persistent configuration.
+    [pscustomobject]@{ Safe=$true; Cutoffs=0; Restarts=0; AwaitingStop=$false;
+        AwaitingRestart=$false; TripUtc=[DateTime]::MinValue; Warning='Unavailable';
+        PeakTemperatureC=$null; CoolingSinceUtc=$null; TotalCoolingSeconds=0.0; CompletedCooldowns=0 }
+}
+
+function Update-PPThermalState {
+    param($State, $TemperatureC, [bool]$TelemetryAvailable, [int]$LimitC,
+        $Snapshot, [bool]$MiningRequested, [bool]$CancelRecovery=$false, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    $wasSafe = $State.Safe
+    if ($TelemetryAvailable -and $null -ne $TemperatureC) {
+        if ($null -eq $State.PeakTemperatureC -or $TemperatureC -gt $State.PeakTemperatureC) { $State.PeakTemperatureC=$TemperatureC }
+        if ($TemperatureC -ge $LimitC) { $State.Safe = $false }
+        elseif ($TemperatureC -le $LimitC - 10) { $State.Safe = $true }
+    }
+    $State.Warning = if (-not $TelemetryAvailable -or $null -eq $TemperatureC) { 'Unavailable' }
+        elseif (-not $State.Safe) { 'Cooling' } elseif ($TemperatureC -ge $LimitC - 5) { 'NearLimit' } else { 'Normal' }
+
+    $fresh = Test-PPFreshTimestamp (Get-PPOption $Snapshot 'UpdatedUtc') -NowUtc $NowUtc
+    $backendState = Get-PPOption $Snapshot 'State'
+    if ($wasSafe -and -not $State.Safe -and $MiningRequested -and $fresh -and $backendState -in @('MINING','STARTING')) {
+        $State.AwaitingStop = $true
+        $State.TripUtc = $NowUtc
+    }
+    # Count acknowledgements, not repeated temperature samples or failed starts.
+    if ($State.AwaitingStop -and $fresh -and $backendState -in @('PAUSED','STOPPED') -and
+        -not (Get-PPOption $Snapshot 'Desired' $true) -and (Get-PPOption $Snapshot 'PolicyStatus') -eq 'Cooling down' -and
+        [DateTime]::Parse($Snapshot.UpdatedUtc).ToUniversalTime() -ge $State.TripUtc) {
+        $State.Cutoffs++
+        $State.CoolingSinceUtc=[DateTime]::Parse($Snapshot.UpdatedUtc).ToUniversalTime()
+        $State.AwaitingStop = $false
+        $State.AwaitingRestart = $true
+    }
+    # Cooling ends at the first valid safe reading, independently of whether
+    # session policy or a manual stop allows mining to restart afterwards.
+    if ($null -ne $State.CoolingSinceUtc -and $State.Safe -and $TelemetryAvailable) {
+        $State.TotalCoolingSeconds += [Math]::Max(0,($NowUtc - $State.CoolingSinceUtc).TotalSeconds)
+        $State.CompletedCooldowns++
+        $State.CoolingSinceUtc=$null
+    }
+    if ($CancelRecovery) { $State.AwaitingStop=$false; $State.AwaitingRestart=$false }
+    if ($State.AwaitingRestart -and $State.Safe -and $TelemetryAvailable -and $MiningRequested -and $fresh -and
+        $backendState -eq 'MINING' -and (Get-PPOption $Snapshot 'Desired' $false) -and
+        [DateTime]::Parse($Snapshot.UpdatedUtc).ToUniversalTime() -gt $State.TripUtc) {
+        $State.Restarts++
+        $State.AwaitingRestart = $false
+    }
+}
+
+function Get-PPCoolingInsights {
+    param($State, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    $completed = Get-PPOption $State 'CompletedCooldowns' 0
+    $total = [double](Get-PPOption $State 'TotalCoolingSeconds' 0)
+    $since = Get-PPOption $State 'CoolingSinceUtc'
+    $ongoing = if ($null -ne $since) { [Math]::Max(0,($NowUtc - $since).TotalSeconds) } else { 0 }
+    [pscustomobject]@{ PeakTemperatureC=(Get-PPOption $State 'PeakTemperatureC');
+        TotalCoolingSeconds=($total + $ongoing); AverageCooldownSeconds=$(if ($completed -gt 0) { $total / $completed } else { $null });
+        CoolingActive=($null -ne $since); CompletedCooldowns=$completed }
+}
+
 function Get-PPMiningDecision {
     param(
         [ValidateSet('Locked','Unlocked','Unknown')][string]$SessionState,
@@ -239,12 +300,13 @@ function Test-PPOtherMinerRunning {
 }
 
 function Get-PPGpuTemperature {
-    param([string]$GpuList = '0')
+    param([string]$GpuList = '0', [Threading.CancellationToken]$CancellationToken=[Threading.CancellationToken]::None)
 
+    $updated = [DateTime]::UtcNow.ToString('o')
     $path = Find-PPNvidiaSmi
-    if (-not $path) { return [pscustomobject]@{ Available=$false; TemperatureC=$null } }
+    if (-not $path) { return [pscustomobject]@{ Available=$false; TemperatureC=$null; UpdatedUtc=$updated; GpuList=$GpuList } }
     try {
-        $result = Invoke-PPCommand $path @('--query-gpu=index,name,driver_version,temperature.gpu,utilization.gpu,power.draw','--format=csv,noheader,nounits') 5
+        $result = Invoke-PPCommand $path @('--query-gpu=index,name,driver_version,temperature.gpu,utilization.gpu,power.draw','--format=csv,noheader,nounits') 5 -CancellationToken $CancellationToken
         if ($result.ExitCode -ne 0) { throw 'nvidia-smi failed.' }
         $selected = @($GpuList -split ',' | ForEach-Object { $_.Trim() })
         $temperatures = @()
@@ -253,7 +315,8 @@ function Get-PPGpuTemperature {
             $parts = @($line -split ',' | ForEach-Object { $_.Trim() })
             if ($parts.Count -eq 6 -and $selected -contains $parts[0]) {
                 $value = 0.0
-                if ([double]::TryParse($parts[3],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$value)) { $temperatures += $value }
+                if ([double]::TryParse($parts[3],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$value) -and
+                    -not [double]::IsNaN($value) -and -not [double]::IsInfinity($value) -and $value -ge 0 -and $value -le 150) { $temperatures += $value }
                 $util=$null; $power=$null; $parsed=0.0
                 if ([double]::TryParse($parts[4],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$parsed)) { $util=$parsed }
                 if ([double]::TryParse($parts[5],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$parsed)) { $power=$parsed }
@@ -261,10 +324,128 @@ function Get-PPGpuTemperature {
             }
         }
         if ($temperatures.Count -ne $selected.Count) { throw 'Temperature unavailable for one or more configured GPUs.' }
-        [pscustomobject]@{ Available=$true; TemperatureC=($temperatures | Measure-Object -Maximum).Maximum; Gpus=$gpus }
+        [pscustomobject]@{ Available=$true; TemperatureC=($temperatures | Measure-Object -Maximum).Maximum; Gpus=$gpus; UpdatedUtc=$updated; GpuList=$GpuList }
     } catch {
-        [pscustomobject]@{ Available=$false; TemperatureC=$null }
+        [pscustomobject]@{ Available=$false; TemperatureC=$null; UpdatedUtc=$updated; GpuList=$GpuList }
     }
+}
+
+function New-PPGpuPoller {
+    [pscustomobject]@{ Pipeline=$null; Pending=$null; GpuList=''; Snapshot=$null;
+        ModulePath=(Join-Path $PSScriptRoot 'PearlPilot.psm1'); Cancellation=$null; LastStartedUtc=[DateTime]::MinValue }
+}
+
+function Update-PPGpuPoller {
+    param($Poller, [string]$GpuList, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    if ($Poller.Pending -and $Poller.Pending.IsCompleted) {
+        try {
+            $results = @($Poller.Pipeline.EndInvoke($Poller.Pending))
+            if ($results.Count -and $Poller.GpuList -eq $GpuList) { $Poller.Snapshot = $results[-1] }
+        } catch {
+            $Poller.Snapshot = $null
+        } finally {
+            $Poller.Pipeline.Dispose(); $Poller.Pipeline=$null; $Poller.Pending=$null
+            $Poller.Cancellation.Dispose(); $Poller.Cancellation=$null
+        }
+    }
+    if ($Poller.GpuList -ne $GpuList) { $Poller.Snapshot=$null }
+    if (-not $Poller.Pending -and ($Poller.GpuList -ne $GpuList -or ($NowUtc - $Poller.LastStartedUtc).TotalSeconds -ge 10)) {
+        $Poller.GpuList = $GpuList
+        $Poller.LastStartedUtc = $NowUtc
+        $Poller.Pipeline = [PowerShell]::Create()
+        $Poller.Cancellation = New-Object Threading.CancellationTokenSource
+        [void]$Poller.Pipeline.AddScript({
+            param($ModulePath,$SelectedGpus,$CancellationToken)
+            $ErrorActionPreference = 'Stop'
+            Import-Module $ModulePath -Force
+            Get-PPGpuTemperature -GpuList $SelectedGpus -CancellationToken $CancellationToken
+        }.ToString()).AddArgument($Poller.ModulePath).AddArgument($GpuList).AddArgument($Poller.Cancellation.Token)
+        try { $Poller.Pending = $Poller.Pipeline.BeginInvoke() }
+        catch { $Poller.Pipeline.Dispose(); $Poller.Pipeline=$null; $Poller.Snapshot=$null; $Poller.Cancellation.Dispose(); $Poller.Cancellation=$null }
+    }
+}
+
+function Stop-PPGpuPoller {
+    param($Poller)
+    if ($Poller -and $Poller.Pipeline) {
+        try {
+            # Let the command runner kill its child process before stopping the runspace.
+            $Poller.Cancellation.Cancel()
+            if ($Poller.Pending) { [void]$Poller.Pending.AsyncWaitHandle.WaitOne(1000) }
+            $Poller.Pipeline.Stop()
+        } finally {
+            $Poller.Pipeline.Dispose(); $Poller.Pipeline=$null; $Poller.Pending=$null
+            $Poller.Cancellation.Dispose(); $Poller.Cancellation=$null
+        }
+    }
+}
+
+function Get-PPTelemetryFreshness {
+    param($Snapshot, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    $stamp = Get-PPOption $Snapshot 'UpdatedUtc'
+    $at = [DateTime]::MinValue
+    if (-not [DateTime]::TryParse($stamp,[Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::RoundtripKind,[ref]$at) -or ($at.ToUniversalTime() - $NowUtc).TotalSeconds -gt 5) {
+        return [pscustomobject]@{ Fresh=$false; AgeSeconds=$null; Text='No reading' }
+    }
+    $age = [Math]::Max(0,[Math]::Floor(($NowUtc - $at.ToUniversalTime()).TotalSeconds))
+    $fresh = Test-PPFreshTimestamp $stamp -NowUtc $NowUtc
+    $text = if ($fresh) { 'Updated {0}s ago' -f $age } else { 'Stale ({0}s old)' -f $age }
+    [pscustomobject]@{ Fresh=$fresh; AgeSeconds=$age; Text=$text }
+}
+
+function Get-PPGpuPower {
+    param($Gpu, [DateTime]$NowUtc=[DateTime]::UtcNow, [switch]$RequirePositive)
+    if (-not (Get-PPTelemetryFreshness $Gpu $NowUtc).Fresh -or -not (Get-PPOption $Gpu 'Available' $false)) { return }
+    $devices = @(Get-PPOption $Gpu 'Gpus' @())
+    if (-not $devices.Count) { return }
+    $watts = 0.0
+    foreach ($device in $devices) {
+        $power = Get-PPOption $device 'PowerWatts'
+        if ($null -eq $power -or $power -lt 0 -or ($RequirePositive -and $power -eq 0) -or [double]::IsNaN($power) -or [double]::IsInfinity($power)) { return }
+        $watts += $power
+    }
+    $watts
+}
+
+function Get-PPPowerEfficiency {
+    param($Snapshot, $Gpu, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    if (-not (Get-PPTelemetryFreshness $Snapshot $NowUtc).Fresh) { return }
+    $watts = Get-PPGpuPower $Gpu $NowUtc -RequirePositive
+    if ($null -eq $watts -or $watts -le 0) { return }
+    $rate = Get-PPOption (Get-PPOption $Snapshot 'Telemetry') 'Hashrate'
+    if ((Get-PPOption $Snapshot 'State') -ne 'MINING' -or $null -eq $rate -or $rate -le 0 -or
+        [double]::IsNaN($rate) -or [double]::IsInfinity($rate)) { return }
+    [pscustomobject]@{ PowerWatts=$watts; HashesPerWatt=($rate / $watts) }
+}
+
+function New-PPTemperatureHistory {
+    [pscustomobject]@{ Samples=(New-Object Collections.ArrayList); Events=(New-Object Collections.ArrayList); GpuList=''; LastSampleUtc=''; Cutoffs=0; Restarts=0 }
+}
+
+function Update-PPTemperatureHistory {
+    param($History, $Gpu, [string]$GpuList, [int]$Cutoffs, [int]$Restarts, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    if ($History.GpuList -ne $GpuList) {
+        $History.Samples.Clear(); $History.Events.Clear(); $History.LastSampleUtc=''; $History.GpuList=$GpuList
+        $History.Cutoffs=$Cutoffs; $History.Restarts=$Restarts
+    }
+    $stamp = Get-PPOption $Gpu 'UpdatedUtc'
+    if ($stamp -and $stamp -ne $History.LastSampleUtc -and (Get-PPTelemetryFreshness $Gpu $NowUtc).Fresh) {
+        $temperature = if (Get-PPOption $Gpu 'Available' $false) { Get-PPOption $Gpu 'TemperatureC' } else { $null }
+        [void]$History.Samples.Add([pscustomobject]@{ At=[DateTime]::Parse($stamp).ToUniversalTime(); TemperatureC=$temperature })
+        $History.LastSampleUtc=$stamp
+    }
+    foreach ($kind in @('Stop','Restart')) {
+        $count = if ($kind -eq 'Stop') { $Cutoffs } else { $Restarts }
+        $previous = if ($kind -eq 'Stop') { $History.Cutoffs } else { $History.Restarts }
+        if ($count -gt $previous) {
+            [void]$History.Events.Add([pscustomobject]@{ At=$NowUtc; Kind=$kind; Count=$count })
+        }
+    }
+    $History.Cutoffs=$Cutoffs; $History.Restarts=$Restarts
+    $since = $NowUtc.AddMinutes(-15)
+    while ($History.Samples.Count -and ($History.Samples[0].At -lt $since -or $History.Samples.Count -gt 180)) { $History.Samples.RemoveAt(0) }
+    while ($History.Events.Count -and ($History.Events[0].At -lt $since -or $History.Events.Count -gt 300)) { $History.Events.RemoveAt(0) }
 }
 
 function Get-PPIdleSeconds {

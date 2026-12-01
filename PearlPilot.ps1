@@ -19,7 +19,9 @@ $script:temperatureC = $null
 $script:telemetryAvailable = $false
 $script:gpuSnapshot = $null
 $script:thermalSafe = $true
-$script:lastGpuPollUtc = [DateTime]::MinValue
+$script:thermalState = New-PPThermalState
+$script:gpuPoller = New-PPGpuPoller
+$script:temperatureHistory = New-PPTemperatureHistory
 $script:lastReconcileUtc = [DateTime]::UtcNow
 $script:manualMining = [bool]$MineNow
 $script:miningRequested = $false
@@ -29,6 +31,7 @@ $script:suspended = $false
 $script:backendWorker = $null
 $script:backendStatus = $null
 $script:lastNotifiedVersion = ''
+$script:notificationTab = 'Backend'
 $script:lastIntentUtc = [DateTime]::MinValue
 $script:lastLoopUtc = [DateTime]::UtcNow
 $script:userStopped = [bool]$configuration.UserStopped
@@ -180,7 +183,7 @@ $exitItem.Add_Click({ $script:exitRequested = $true })
 
 $notify.ContextMenuStrip = $menu
 $notify.Add_DoubleClick({ $menuItem.PerformClick() })
-$notify.Add_BalloonTipClicked({ $script:requestedMenuTab = 'Backend' })
+$notify.Add_BalloonTipClicked({ $script:requestedMenuTab = $script:notificationTab })
 
 try {
     Register-ObjectEvent `
@@ -201,7 +204,8 @@ try {
         if ($script:menuWindow -and $script:menuWindow.Form.IsDisposed) {
             if ($script:menuWindow.Form.Tag) {
                 $script:lockedSinceUtc = if ($sessionState -eq 'Locked') { [DateTime]::UtcNow } else { $null }
-                $script:lastGpuPollUtc = [DateTime]::MinValue
+                $script:gpuPoller.LastStartedUtc = [DateTime]::MinValue
+                $script:gpuPoller.Snapshot = $null
                 $automaticItem.Checked = [bool]$configuration.AutomaticMining
             }
             $script:menuWindow = $null
@@ -231,7 +235,8 @@ try {
         if (($now-$script:lastLoopUtc).TotalSeconds -gt 20) {
             $script:sessionState='Unknown'; $script:lockedSinceUtc=$null
             Set-PPSessionState -State (Get-PPCurrentSessionState) -Reason 'Resume or supervision gap'
-            $script:lastGpuPollUtc=[DateTime]::MinValue
+            $script:gpuPoller.LastStartedUtc=[DateTime]::MinValue
+            $script:gpuPoller.Snapshot=$null
         }
         $script:lastLoopUtc=$now
         if (($now - $lastReconcileUtc).TotalSeconds -ge 30) {
@@ -239,20 +244,32 @@ try {
             $script:lastReconcileUtc = $now
         }
 
-        if (($now - $lastGpuPollUtc).TotalSeconds -ge 10) {
-            $gpu = Get-PPGpuTemperature -GpuList ([string]$configuration.GpuList)
-            $script:gpuSnapshot = $gpu
-            $script:telemetryAvailable = [bool]$gpu.Available
-            $script:temperatureC = $gpu.TemperatureC
-            if ($gpu.Available) {
-                if ([int]$gpu.TemperatureC -ge [int]$configuration.TemperatureLimitC) { $script:thermalSafe = $false }
-                $resumeTemperature = [int]$configuration.TemperatureLimitC - 10
-                if (-not $thermalSafe -and [int]$gpu.TemperatureC -le $resumeTemperature) {
-                    $script:thermalSafe = $true
-                }
-            }
-            $script:lastGpuPollUtc = $now
+        Update-PPGpuPoller $gpuPoller ([string]$configuration.GpuList) $now
+        $script:gpuSnapshot = $gpuPoller.Snapshot
+        $script:telemetryAvailable = (Get-PPOption $gpuSnapshot 'Available' $false) -and (Get-PPTelemetryFreshness $gpuSnapshot $now).Fresh
+        $script:temperatureC = if ($telemetryAvailable) { Get-PPOption $gpuSnapshot 'TemperatureC' } else { $null }
+
+        $previousWarning = $thermalState.Warning
+        $previousCutoffs = $thermalState.Cutoffs
+        $previousRestarts = $thermalState.Restarts
+        Update-PPThermalState $thermalState $temperatureC $telemetryAvailable ([int]$configuration.TemperatureLimitC) `
+            $script:backendStatus $script:miningRequested -CancelRecovery:$script:userStopped -NowUtc $now
+        $script:thermalSafe = $thermalState.Safe
+        if ($thermalState.Cutoffs -gt $previousCutoffs) {
+            Write-PPLog ('Mining stopped by heat protection. This run: {0} heat stops, {1} heat restarts.' -f $thermalState.Cutoffs,$thermalState.Restarts)
         }
+        if ($thermalState.Warning -ne $previousWarning -and $thermalState.Warning -in @('NearLimit','Cooling')) {
+            $heatMessage = if ($thermalState.Warning -eq 'Cooling') {
+                'GPU at {0} °C. Mining is blocked by heat protection until {1} °C or below.' -f $temperatureC,([int]$configuration.TemperatureLimitC - 10)
+            } else { 'GPU at {0} °C, near the {1} °C mining cutoff.' -f $temperatureC,$configuration.TemperatureLimitC }
+            Write-PPLog $heatMessage
+            $script:notificationTab = 'Statistics'
+            $notify.ShowBalloonTip(5000,'GPU heat warning',$heatMessage,[Windows.Forms.ToolTipIcon]::Warning)
+        }
+        if ($thermalState.Restarts -gt $previousRestarts) {
+            Write-PPLog ('Mining resumed after cooling. This run: {0} heat stops, {1} heat restarts.' -f $thermalState.Cutoffs,$thermalState.Restarts)
+        }
+        Update-PPTemperatureHistory $temperatureHistory $gpuSnapshot ([string]$configuration.GpuList) $thermalState.Cutoffs $thermalState.Restarts $now
 
         $decision = Get-PPMiningDecision `
             -SessionState $sessionState `
@@ -291,6 +308,7 @@ try {
                 if ([version]$newVersion -gt [version]$script:backendStatus.Installed.Version -and $newVersion -ne $script:lastNotifiedVersion) {
                     $title='WildRig update available'
                     $message="WildRig $newVersion is available. Click here, then choose Update."
+                    $script:notificationTab = 'Backend'
                     $notify.ShowBalloonTip(5000,$title,$message,[Windows.Forms.ToolTipIcon]::Info)
                     $script:lastNotifiedVersion=$newVersion
                 }
@@ -300,6 +318,7 @@ try {
         $status = Get-PPTrayStatus $displaySnapshot $decision.Status $temperatureC $workerExited
         Set-PPMenuText $tray.Status $status.Title
         Set-PPMenuText $tray.Detail $status.Detail
+        Update-PPTrayDashboard $tray $displaySnapshot $gpuSnapshot $thermalState $now
         $tone = if ($status.HasIssue) { 'Warning' } elseif ($status.Mining) { 'Accent' } else { 'RailText' }
         $tray.Status.ForeColor = $script:menuColors[$tone]
         if ($detailsItem.Available -ne $status.HasIssue) { $detailsItem.Available = $status.HasIssue }
@@ -312,7 +331,11 @@ try {
             Set-PPMenuText $script:menuWindow.Statistics.MineButton $miningAction
             $script:menuWindow.Statistics.MineButton.Enabled = -not $workerExited
             $unavailable = if ($workerExited) { $decision.Status } else { 'Waiting for the mining controller' }
-            Update-PPStatisticsPage $script:menuWindow.Statistics $displaySnapshot $script:gpuSnapshot $decision.Status $unavailable
+            Update-PPStatisticsPage $script:menuWindow.Statistics $displaySnapshot $script:gpuSnapshot $decision.Status $unavailable `
+                -ThermalState $thermalState -TemperatureLimitC ([int]$configuration.TemperatureLimitC) -ReadingSnapshot $script:backendStatus
+        }
+        if ($menuTab -eq 'History') {
+            Update-PPHistoryPage $script:menuWindow.History $temperatureHistory $gpuSnapshot ([int]$configuration.TemperatureLimitC) $now -ThermalState $thermalState
         }
         $tip = 'PearlPilot · ' + $status.Title
         $notify.Text = $tip.Substring(0, [Math]::Min(63, $tip.Length))
@@ -323,6 +346,7 @@ try {
     [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'PearlPilot stopped', 'OK', 'Error')
 } finally {
     try { Stop-PPManagedMiner -Reason 'PearlPilot exited' } catch { Write-PPLog $_.Exception.Message }
+    Stop-PPGpuPoller $gpuPoller
     if ($script:menuWindow) { $script:menuWindow.Form.Dispose() }
     Unregister-Event -SourceIdentifier 'PearlPilot.Session' -ErrorAction SilentlyContinue
     Unregister-Event -SourceIdentifier 'PearlPilot.Power' -ErrorAction SilentlyContinue

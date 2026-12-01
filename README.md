@@ -48,10 +48,37 @@ Double-click **`RunPearlPilot.vbs`** to start the app without a console window. 
 | **Mine now / Stop mining** | Start a manual session, or stop and persist the stop choice |
 | **View backend details / Retry mining controller** | Appears when the controller reports a problem. Retry preserves your mining preferences |
 | **Automatic mining** | Enable or disable the lock/idle policy; re-enabling clears a saved manual stop |
-| **Open Menu** | Open live statistics, settings, backend controls and diagnostics, and logs in one window |
+| **Open Menu** | Open Overview, Settings, Backend controls, Logs and temperature History |
 | **Exit PearlPilot** | Stop the owned miner and exit the tray app |
 
-**Menu** opens on **Overview**, which shows live mining and GPU data. The **Settings** and **Backend** pages pause mining. **Logs** shows recent PearlPilot and WildRig messages and can open the log folder.
+The tray popup includes a mini-dashboard with hashrate, hottest selected GPU temperature, total selected GPU power and efficiency. Unavailable or stale readings display `—`; heat warnings highlight the temperature.
+
+**Menu** opens on **Overview**. The **Settings** and **Backend** pages pause mining; **Overview**, **Logs** and **History** do not.
+
+### Live statistics and cooling insights
+
+**Overview** shows mining state, pool connection, shares, GPU utilization, power and efficiency. Miner and container uptime use `HH:MM:SS`, with total hours continuing beyond 24. GPU queries run in the background, normally every 10 seconds, so a slow query does not block the tray. Reading ages are displayed; readings older than 15 seconds are stale. Missing or stale GPU temperature data prevents mining.
+
+Efficiency is current hashrate divided by the combined power draw of every selected GPU, displayed in **TH/W**. It appears only while mining with fresh hashrate and valid positive power readings for every selected GPU. This measures GPU efficiency, not total system power or mining profitability.
+
+**History** plots the last 15 minutes of the hottest selected GPU temperature, with the configured cutoff and cooling thresholds, confirmed heat-stop/restart markers, and gaps for missing readings. Times are local. History stays in memory for the current app run; changing the selected GPUs clears the chart.
+
+Heat warnings appear within 5 °C of the configured cutoff and when thermal protection blocks mining. With the default 82 °C limit, mining can resume at 72 °C or below, subject to the other mining policies. Clicking a heat notification opens Overview.
+
+The GPU activity panel lists heat-stop/restart counters and cooling insights for the current **PearlPilot run**, resetting when the app exits. History also shows the peak temperature, total cooling time and average cooldown below its chart:
+
+- **Heat stops / restarts:** confirmed thermal stops and confirmed mining restarts after cooling. Repeated hot samples and failed starts do not increment these counters.
+- **Peak temperature:** the highest valid selected-GPU temperature observed during the run.
+- **Cooling time:** time from confirmed thermal stops until safe temperature is observed, including an ongoing cooldown.
+- **Average cooldown:** the mean duration of completed cooldowns; `—` until the first one finishes. Cooling completion does not require mining to restart.
+
+### Logs
+
+**Logs** displays the most recent 150 lines from the selected PearlPilot or WildRig log and refreshes every two seconds while visible. Scrolling up pauses automatic following so new entries do not move the entry you are reading; returning to the bottom resumes following. **Refresh** reads immediately, and **Open log folder** opens the source files.
+
+**Clear Logs** clears the selected log's display immediately. A saved timestamp cutoff keeps earlier entries hidden across polling, refreshes and app restarts, including when Docker rewrites recent log history. It does not delete source logs or affect mining. New entries appear normally. The cutoff lives in `Runtime\log-view.json`; unreadable view state is ignored so the menu remains usable, and the next successful clear saves fresh view state.
+
+### Starting and stopping
 
 Normal startup reevaluates automatic policy; it does not restore a manual mining session. A manual stop survives restarts. To explicitly start manually from a terminal:
 
@@ -112,18 +139,19 @@ References: [official WildRig releases](https://github.com/andru-kun/wildrig-mul
 | Build fails | Open `%LOCALAPPDATA%\PearlPilot\Backend\last-build.log`. Check connectivity to Docker Hub, GitHub and the Ubuntu snapshot, plus Docker disk space. |
 | STARTING persists | Inspect pool/DNS connectivity, payout address, API errors and miner logs. No useful work for 120 seconds triggers bounded recovery. |
 | Repeated failures / ERROR | Correct the cause and choose **Retry**. Recovery backs off and stops after six failures; it never enables a native fallback. |
-| Cooling down / telemetry unavailable | Allow a 10 °C cooldown and verify temperatures for every configured GPU. The tray shows the pause reason; application log transitions include policy, GPU temperature and telemetry availability. |
+| Cooling down / telemetry unavailable | Allow a 10 °C cooldown and verify temperatures for every configured GPU. Check reading ages, per-run cooling insights and History. Missing or stale GPU temperatures block mining; application log transitions include policy, GPU temperature and telemetry availability. |
+| Efficiency shows `—` | Mining must be active with fresh hashrate and valid positive power data for every selected GPU. Paused mining, unavailable power data and stale readings do not produce an efficiency estimate. |
 | Saved settings cannot be read | Back up and repair `%LOCALAPPDATA%\PearlPilot\config.json`, or move it aside to configure again. Invalid JSON is not silently overwritten. |
 | Exit code 139 during shutdown | This occurred with upstream 0.51.8 in testing. Cleanup is checked separately; an intentional stop does not trigger restart. |
 
-Settings and runtime data live in **`%LOCALAPPDATA%\PearlPilot`**, outside your checkout. `config.json` holds preferences; `Logs` holds application/miner logs; `Backend` holds downloads, image records, diagnostics and benchmark results; `Runtime` holds worker IPC and recovery state. Unknown saved settings survive upgrades. Cleanup is limited to PearlPilot ownership labels and never globally prunes Docker resources.
+Settings and runtime data live in **`%LOCALAPPDATA%\PearlPilot`**, outside your checkout. `config.json` holds preferences; `Logs` holds application/miner logs; `Backend` holds downloads, image records, diagnostics and benchmark results; `Runtime` holds worker IPC, recovery state and log-view cutoffs. Temperature history and per-run thermal statistics are not persisted. Unknown saved settings survive upgrades. Cleanup is limited to PearlPilot ownership labels and never globally prunes Docker resources.
 
 ## Development
 
 There is no compiled Windows app, package manager, Python requirement or separately installed PowerShell module. The checkout contains everything except the host prerequisites and verified downloads.
 
 ```powershell
-# Same syntax, unit and worker-IPC checks as CI:
+# Same syntax, unit, Windows Forms UI and worker-IPC checks as CI:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Tests\Run-Tests.ps1
 
 # Build and validate without opening Settings or starting mining:
@@ -138,11 +166,13 @@ For a completely separate, empty installation cache, use `Install.ps1 -NoLaunch 
 
 The mining smoke test requires positive work, GPU activity, a connected pool, an accepted share and confirmed cleanup. A short session may find no share and correctly remain unvalidated. Tests do not establish long-term stability or physical lock/sleep/sign-in behavior.
 
+The regular suite also covers scrollbar overflow and resizing, duration formatting, log clearing and scroll position, background GPU polling, stale readings, efficiency, chart rendering and thermal statistics using simulated samples. It does not start mining or deliberately heat the GPU. Test output and UI previews stay under the ignored `Tests/.test-output/` directory. Charts use the Windows .NET Framework chart control; no external chart package is required.
+
 | Path | Purpose |
 | --- | --- |
 | `Install.ps1`, `RunPearlPilot.vbs`, `Uninstall.ps1` | Install/update, hidden launch and removal |
-| `PearlPilot.ps1` | Tray UI, settings, statistics and host mining policy |
-| `Core/` | Configuration defaults, backend worker, menu and Docker build files |
+| `PearlPilot.ps1` | Tray lifecycle, background polling coordination, thermal tracking and host mining policy |
+| `Core/` | Configuration, telemetry and thermal helpers, Windows Forms UI, backend worker and Docker build files |
 | `Assets/` | Windows tray and desktop shortcut icon |
 | `Tests/` | Regression fixtures, project checks and opt-in hardware smoke test |
 
