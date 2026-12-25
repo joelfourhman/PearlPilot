@@ -214,7 +214,8 @@ function Update-PPStatisticsPage {
     $usage = Get-PPOption $primary 'Utilization'
     $power = Get-PPGpuPower $Gpu $NowUtc
     $activity=@()
-    if ($null -ne $usage) { $activity += '{0:N0}% utilization' -f $usage }
+    if ($devices.Count -gt 1) {$activity += ('{0} GPUs · see Performance' -f $devices.Count)}
+    elseif ($null -ne $usage) { $activity += '{0:N0}% utilization' -f $usage }
     if ($null -ne $power) { $activity += '{0:N0} W' -f $power }
     Set-PPMenuText $Page.GpuPower $(if ($activity.Count) { $activity -join ' · ' } else { 'GPU activity unavailable' })
     $additional=@()

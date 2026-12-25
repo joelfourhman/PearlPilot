@@ -48,6 +48,7 @@ $script:thermalState = New-PPThermalState
 $script:gpuPoller = New-PPGpuPoller
 $script:temperatureHistory = New-PPTemperatureHistory
 $script:miningHistory = New-PPMiningHistory
+$script:dailyHistory = New-PPDailyHistory $dataRoot
 $script:lastReconcileUtc = [DateTime]::UtcNow
 $script:manualMining = $startupPlan.MineNow
 $script:miningRequested = $false
@@ -269,6 +270,13 @@ try {
             $script:lastIntentUtc=$now
             $lastMenuTab=$menuTab
             try { $script:backendStatus=Read-PPJson $backendStatusPath } catch { }
+            try {
+                $current=Get-PPBackendDisplaySnapshot $script:backendStatus $script:miningRequested $workerExited $now
+                Update-PPDailyHistory $dailyHistory $current $gpuSnapshot $now
+                if ($menuTab -eq 'History' -and $script:menuWindow.Activity.Section -eq 'Performance') {
+                    Update-PPPerformancePage $script:menuWindow.Activity.Performance $dailyHistory $gpuSnapshot $now
+                }
+            } catch {$dailyHistory.Warning='Daily performance readings are temporarily unavailable.'}
             if ($maintenanceOpen) {
                 if ($workerExited) { Update-PPBackendPage $script:menuWindow.Backend $null $decision.Status }
                 else { Update-PPBackendPage $script:menuWindow.Backend $script:backendStatus 'Waiting for the mining controller.' }
@@ -288,6 +296,7 @@ try {
             throw 'Mining controller shutdown is still in progress; the next launch will wait for its backend lock.'
         }
     } catch { Write-PPLog $_.Exception.Message }
+    Save-PPDailyHistory $dailyHistory -Force
     Stop-PPGpuPoller $gpuPoller
     if ($script:menuWindow) { $script:menuWindow.Form.Dispose() }
     Unregister-Event -SourceIdentifier 'PearlPilot.Session' -ErrorAction SilentlyContinue

@@ -146,5 +146,6 @@ function Get-PPStartupPlan {
 . (Join-Path $PSScriptRoot 'MiningPolicy.ps1')
 . (Join-Path $PSScriptRoot 'GpuTelemetry.ps1')
 . (Join-Path $PSScriptRoot 'History.ps1')
+. (Join-Path $PSScriptRoot 'Performance.ps1')
 
 Export-ModuleMember -Function *-PP*

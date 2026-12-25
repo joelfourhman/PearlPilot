@@ -184,7 +184,7 @@ function Format-PPDuration {
 }
 
 function Set-PPActivitySection {
-    param($Activity, [ValidateSet('Preferences','Logs','Tools')][string]$Section)
+    param($Activity, [ValidateSet('Preferences','Performance','Logs','Tools')][string]$Section)
     $Activity.Section=$Section
     foreach ($name in $Activity.Panels.Keys) {
         $selected=$name -eq $Section
@@ -198,14 +198,14 @@ function Add-PPActivityPage {
     param($Page, [string]$PanelId, $Form)
     $grid=New-PPMenuGrid 1 @(50,0)
     $Page.Controls.Add($grid)
-    $sectionNames=if ($Form) { @('Preferences','Logs','Tools') } else { @('Logs','Tools') }
+    $sectionNames=if ($Form) { @('Preferences','Performance','Logs','Tools') } else { @('Logs','Tools') }
     $segments=New-PPMenuGrid $sectionNames.Count @(36)
     $segments.Margin=New-Object Windows.Forms.Padding(0,0,0,14)
     $grid.Controls.Add($segments,0,0)
     $hostPanel=New-Object Windows.Forms.Panel
     $hostPanel.Dock='Fill'; $hostPanel.Margin=New-Object Windows.Forms.Padding(0)
     $grid.Controls.Add($hostPanel,0,1)
-    $activity=[pscustomobject]@{ Section=''; Panels=@{}; Buttons=@{}; History=$null; Backend=$null }
+    $activity=[pscustomobject]@{ Section=''; Panels=@{}; Buttons=@{}; History=$null; Backend=$null; Performance=$null }
     foreach ($name in $sectionNames) {
         $panel=New-Object Windows.Forms.Panel
         $panel.Dock='Fill'; $panel.Visible=$false
@@ -217,6 +217,7 @@ function Add-PPActivityPage {
         $segments.Controls.Add($button); $activity.Buttons[$name]=$button
     }
     if ($Form) { Add-PPSettingsPage $Form $activity.Panels.Preferences }
+    if ($Form) { $activity.Performance=Add-PPPerformancePage $activity.Panels.Performance }
     Add-PPLogsPage $activity.Panels.Logs
     $activity.Backend=Add-PPBackendPage $activity.Panels.Tools $PanelId
     Set-PPActivitySection $activity 'Logs'
@@ -354,6 +355,7 @@ function Show-PPMenu {
 . (Join-Path $PSScriptRoot 'SettingsPage.ps1')
 . (Join-Path $PSScriptRoot 'MaintenancePage.ps1')
 . (Join-Path $PSScriptRoot 'LogsPage.ps1')
+. (Join-Path $PSScriptRoot 'PerformancePage.ps1')
 
 . (Join-Path $PSScriptRoot 'Dashboard.ps1')
 . (Join-Path $PSScriptRoot 'TuningChart.ps1')

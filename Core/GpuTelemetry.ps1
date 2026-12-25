@@ -33,7 +33,7 @@ function Get-PPGpuTemperature {
                 $util=$null; $power=$null; $parsed=0.0
                 if ([double]::TryParse($parts[4],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$parsed)) { $util=$parsed }
                 if ([double]::TryParse($parts[5],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$parsed)) { $power=$parsed }
-                $gpus += [pscustomobject]@{ Index=$parts[0]; Name=$parts[1]; Driver=$parts[2]; Utilization=$util; PowerWatts=$power }
+                $gpus += [pscustomobject]@{ Index=$parts[0]; Name=$parts[1]; Driver=$parts[2]; TemperatureC=$value; Utilization=$util; PowerWatts=$power }
             }
         }
         if ($temperatures.Count -ne $selected.Count) { throw 'Temperature unavailable for one or more configured GPUs.' }

@@ -65,6 +65,7 @@ function Publish-Status {
     $installed=Read-PPInstallation $DataRoot
     Write-PPJson $statusPath ([pscustomobject]@{ UpdatedUtc=[DateTime]::UtcNow.ToString('o'); State=$state.State; Backend=$state.Backend;
         Desired=$state.Desired; Error=$state.LastError; Failures=$state.Failures; NextAttemptUtc=$state.NextAttemptUtc.ToString('o');
+        SessionStartedUtc=$(if ($state.StartedUtc) {$state.StartedUtc.ToString('o')});
         IntentUpdatedUtc=(Get-PPOption $intent 'UpdatedUtc'); Cooling=(-not $workerThermal.Safe);
         ThermalTripUtc=$workerThermal.TripUtc.ToString('o');
         PolicyStatus=$policy; TemperatureC=(Get-PPOption $intent 'TemperatureC'); TelemetryAvailable=(Get-PPOption $intent 'TelemetryAvailable');
