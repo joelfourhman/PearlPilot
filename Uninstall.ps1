@@ -10,23 +10,29 @@ $dataRoot = Get-PPDataRoot
 $action='Stop PearlPilot and remove its sign-in startup and owned container'
 if ($DeleteUserData) {$action+='; delete its settings and logs'}
 if (-not $PSCmdlet.ShouldProcess($dataRoot,$action)) {return}
-Disable-PPStartup
-$escapedScript = [regex]::Escape((Join-Path $appRoot 'PearlPilot.ps1'))
-$applicationProcesses=@(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match $escapedScript })
-$applicationProcesses |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-$workerScript=[regex]::Escape((Join-Path $appRoot 'Core\BackendWorker.ps1'))
-Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match $workerScript -and $_.ParentProcessId -in @($applicationProcesses | ForEach-Object {$_.ProcessId}) } |
-    ForEach-Object {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}
-Start-Sleep -Milliseconds 250
+
+function Wait-PPUninstallLock {
+    param([Threading.Mutex]$Lock, [int]$Milliseconds)
+    try { $Lock.WaitOne($Milliseconds) } catch [Threading.AbandonedMutexException] { $true }
+}
 
 $identity=Get-PPBackendIdentity $dataRoot
-$mutex=New-Object Threading.Mutex($false,"Local\PearlPilotBackend-$($identity.Owner)")
+$tray=New-Object Threading.Mutex($false,"Local\$(Get-PPStartupTaskName)")
+$trayAcquired=$false
+$mutex=$null
 $acquired=$false
 try {
-    try {$acquired=$mutex.WaitOne(30000)} catch [Threading.AbandonedMutexException] {$acquired=$true}
+    # Keep both locks until deletion is complete. A concurrent relaunch cannot
+    # recreate startup or write settings while uninstall removes them.
+    $trayAcquired=Wait-PPUninstallLock $tray 0
+    if (-not $trayAcquired) {
+        try { $requested=Request-PPTrayShutdown -AppRoot $appRoot -DataRoot $dataRoot }
+        catch { $requested=$false }
+        $trayAcquired=Wait-PPUninstallLock $tray $(if ($requested) {40000} else {0})
+        if (-not $trayAcquired) {throw 'Close setup or exit PearlPilot from the tray, then retry uninstall from the same checkout and user account.'}
+    }
+    $mutex=New-Object Threading.Mutex($false,"Local\PearlPilotBackend-$($identity.Owner)")
+    $acquired=Wait-PPUninstallLock $mutex 30000
     if (-not $acquired) {throw 'Mining controller is still shutting down. Retry uninstall after it releases the backend lock.'}
     try {
         Stop-PPLegacyMiner $dataRoot
@@ -35,12 +41,20 @@ try {
         }
     } finally {Restore-PPMiningPower $dataRoot}
 
-if ($DeleteUserData) {
-    $expected = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PearlPilot'))
-    $target = [IO.Path]::GetFullPath($dataRoot)
-    if ($target -ne $expected) { throw "Refusing to delete unexpected data path: $target" }
-    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
-}
+    Disable-PPStartup
+    if ($DeleteUserData -and (Test-Path -LiteralPath $dataRoot)) {
+        $expected = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PearlPilot'))
+        $target = [IO.Path]::GetFullPath($dataRoot)
+        if ($target -ne $expected -or ((Get-Item -LiteralPath $target -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to delete unexpected data path: $target"
+        }
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+    }
 
-Write-Host 'PearlPilot startup and owned processes removed.'
-} finally {if ($acquired) {$mutex.ReleaseMutex()};$mutex.Dispose()}
+    Write-Host 'PearlPilot startup and owned processes removed.'
+} finally {
+    if ($acquired) {$mutex.ReleaseMutex()}
+    if ($mutex) {$mutex.Dispose()}
+    if ($trayAcquired) {$tray.ReleaseMutex()}
+    $tray.Dispose()
+}

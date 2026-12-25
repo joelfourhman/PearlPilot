@@ -96,15 +96,16 @@ function Test-PPConfiguration {
     if ([string]$Configuration.GpuList -notmatch '^\d+(,\d+)*$') {
         $errors += 'GPU index must be one or more comma-separated numbers.'
     }
-    if ([int]$Configuration.LockDelayMinutes -lt 0 -or [int]$Configuration.LockDelayMinutes -gt 60) {
+    $number=0
+    if (-not [int]::TryParse([string]$Configuration.LockDelayMinutes,[ref]$number) -or $number -lt 0 -or $number -gt 60) {
         $errors += 'The lock delay must be between 0 and 60 minutes.'
     }
-    if ([int]$Configuration.TemperatureLimitC -lt 50 -or [int]$Configuration.TemperatureLimitC -gt 95) {
+    if (-not [int]::TryParse([string]$Configuration.TemperatureLimitC,[ref]$number) -or $number -lt 50 -or $number -gt 95) {
         $errors += 'The temperature limit must be between 50 and 95 °C.'
     }
     if ($Configuration.PSObject.Properties['Backend']) {
         if ($Configuration.Backend -notin @('Auto','Docker')) { $errors += 'Only the isolated Docker backend is supported.' }
-        if ([int]$Configuration.IdleMinutes -lt 0 -or [int]$Configuration.IdleMinutes -gt 120) { $errors += 'Idle minutes must be 0 (disabled) through 120.' }
+        if (-not [int]::TryParse([string]$Configuration.IdleMinutes,[ref]$number) -or $number -lt 0 -or $number -gt 120) { $errors += 'Idle minutes must be 0 (disabled) through 120.' }
         if ($Configuration.GamingProcesses -and $Configuration.GamingProcesses -notmatch '^[A-Za-z0-9_. -]+(,[A-Za-z0-9_. -]+)*$') { $errors += 'Gaming processes must be comma-separated process names.' }
         try { [void](Get-PPMiningArgv $Configuration) } catch { $errors += $_.Exception.Message }
     }
@@ -114,6 +115,30 @@ function Test-PPConfiguration {
     }
 
     [pscustomobject]@{ Valid=($errors.Count -eq 0); Errors=$errors }
+}
+
+function Get-PPStartupPlan {
+    param($Configuration, [switch]$Setup, [switch]$MineNow)
+    # A JSON string such as "false" casts to true in PowerShell. Use safe checkbox
+    # values for repairs, leaving the on-disk file untouched until the user saves.
+    $errors=@()
+    foreach ($name in @('Configured','AutomaticMining','AutomaticUpdates','StartWithWindows','UserStopped')) {
+        if ($Configuration.$name -isnot [bool]) {
+            $errors += "Invalid saved value for $name."
+            $Configuration.$name=($name -eq 'UserStopped')
+        }
+    }
+    if ($Configuration.Configured) {
+        $validation=Test-PPConfiguration $Configuration -AllowMissingTelemetry
+        $errors += $validation.Errors
+    }
+    $needsSetup=$Setup -or -not $Configuration.Configured -or $errors.Count -gt 0
+    [pscustomobject]@{
+        NeedsSetup=$needsSetup
+        RegisterStartup=(-not $needsSetup -and $Configuration.StartWithWindows)
+        MineNow=($MineNow -and -not $errors.Count)
+        Errors=$errors
+    }
 }
 
 . (Join-Path $PSScriptRoot 'Windows.ps1')

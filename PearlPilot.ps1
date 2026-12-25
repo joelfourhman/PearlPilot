@@ -24,11 +24,16 @@ if ($RestartParentId -gt 0) {
         Start-Sleep -Milliseconds 100
     }
 }
+$created = $false
+$mutex = New-Object Threading.Mutex($true, "Local\$(Get-PPStartupTaskName)", [ref]$created)
+if (-not $created) { $mutex.Dispose(); exit 0 }
 $dataRoot = Initialize-PPDataRoot
+$shutdownSignal = New-PPTrayShutdownSignal -AppRoot $appRoot -DataRoot $dataRoot
 $iconPath = Join-Path $appRoot 'Assets\PearlPilot.ico'
 $script:isAdministrator=Test-PPAdministrator
 $script:configuration = Get-PPConfiguration
-if ($configuration.StartWithWindows) {
+$startupPlan = Get-PPStartupPlan $configuration -Setup:$Setup -MineNow:$MineNow
+if ($startupPlan.RegisterStartup) {
     try {Enable-PPStartup -AppRoot $appRoot}
     catch {Write-PPLog ('Sign-in task update failed: '+$_.Exception.Message)}
 }
@@ -44,7 +49,7 @@ $script:gpuPoller = New-PPGpuPoller
 $script:temperatureHistory = New-PPTemperatureHistory
 $script:miningHistory = New-PPMiningHistory
 $script:lastReconcileUtc = [DateTime]::UtcNow
-$script:manualMining = [bool]$MineNow
+$script:manualMining = $startupPlan.MineNow
 $script:miningRequested = $false
 $script:menuWindow = $null
 $script:requestedMenuTab = ''
@@ -58,15 +63,15 @@ $intentPath = Join-Path $dataRoot 'Runtime\backend-intent.json'
 $backendStatusPath = Join-Path $dataRoot 'Runtime\backend-status.json'
 
 . (Join-Path $appRoot 'Core\TrayActions.ps1')
-
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -replace '[^A-Za-z0-9]', '-'
-$created = $false
-$mutex = New-Object Threading.Mutex($true, "Local\PearlPilot-$sid", [ref]$created)
-if (-not $created) { exit 0 }
 Start-PPBackendWorker
 
-if ($Setup -or -not [bool]$configuration.Configured) {
+if ($startupPlan.NeedsSetup) {
+    if ($startupPlan.Errors.Count) {
+        [void][Windows.Forms.MessageBox]::Show(($startupPlan.Errors -join [Environment]::NewLine),
+            'Review saved settings before mining','OK','Warning')
+    }
     if (-not (Show-PPMenu -Setup)) {
+        $shutdownSignal.Dispose()
         $mutex.ReleaseMutex()
         $mutex.Dispose()
         exit 0
@@ -151,6 +156,7 @@ try {
 
     $lastMenuTab = ''
     while (-not $exitRequested) {
+        if ($shutdownSignal.WaitOne(0)) {break}
         [Windows.Forms.Application]::DoEvents()
 
         if ($script:menuWindow -and $script:menuWindow.Form.IsDisposed) {
@@ -159,6 +165,7 @@ try {
                 $script:gpuPoller.LastStartedUtc = [DateTime]::MinValue
                 $script:gpuPoller.Snapshot = $null
                 $automaticItem.Checked = [bool]$configuration.AutomaticMining
+                $script:userStopped = [bool]$configuration.UserStopped
             }
             $script:menuWindow = $null
         }
@@ -290,6 +297,8 @@ try {
     $notify.Dispose()
     $menu.Dispose()
     $appIcon.Dispose()
-    try { $mutex.ReleaseMutex(); $mutex.Dispose() } catch { }
-    Write-PPLog 'PearlPilot stopped.'
+    $shutdownSignal.Dispose()
+    if ($script:backendWorker) {$script:backendWorker.Dispose()}
+    try { Write-PPLog 'PearlPilot stopped.' }
+    finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }

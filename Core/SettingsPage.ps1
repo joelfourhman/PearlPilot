@@ -142,6 +142,7 @@
             }
             $candidate.Configured = $true
             $candidate.AutomaticMining = $automatic.Checked
+            if ($candidate.AutomaticMining -and -not $config.AutomaticMining) {$candidate.UserStopped=$false}
             $candidate.AutomaticUpdates = $updates.Checked
             $candidate.StartWithWindows = $startup.Checked
             $candidate.Backend = 'Docker'

@@ -174,6 +174,48 @@ function Get-PPStartupTaskName {
     "PearlPilot-$sid"
 }
 
+function Get-PPTraySignalName {
+    param([string]$ScriptPath, [int]$ProcessId, [long]$StartedTicks)
+    $checkout=(Get-PPBackendIdentity $ScriptPath).Owner
+    "Local\$(Get-PPStartupTaskName)-shutdown-$checkout-$ProcessId-$StartedTicks"
+}
+
+function New-PPTrayShutdownSignal {
+    param([string]$AppRoot, [string]$DataRoot)
+    $owner=[pscustomobject]@{
+        ScriptPath=[IO.Path]::GetFullPath((Join-Path $AppRoot 'PearlPilot.ps1'))
+        UserSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        ProcessId=$PID
+        StartedTicks=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+    }
+    $name=Get-PPTraySignalName $owner.ScriptPath $owner.ProcessId $owner.StartedTicks
+    $signal=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::AutoReset,$name)
+    try { Write-PPJson (Join-Path $DataRoot 'Runtime\tray-owner.json') $owner }
+    catch { $signal.Dispose(); throw }
+    $signal
+}
+
+function Request-PPTrayShutdown {
+    param([string]$AppRoot, [string]$DataRoot)
+    # A cooperating tray owns the named event. Never infer ownership from text
+    # in a shell command line, or force-kill a process if its identity is stale.
+    $path=Join-Path $DataRoot 'Runtime\tray-owner.json'
+    if (-not (Test-Path -LiteralPath $path)) {return $false}
+    $owner=Read-PPJson $path
+    $scriptPath=[IO.Path]::GetFullPath((Join-Path $AppRoot 'PearlPilot.ps1'))
+    if ($scriptPath -ne $owner.ScriptPath -or
+        [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $owner.UserSid) {return $false}
+    $process=Get-Process -Id ([int]$owner.ProcessId) -ErrorAction SilentlyContinue
+    if (-not $process) {return $false}
+    try {
+        $started=$process.StartTime.ToUniversalTime().Ticks
+        if ($started -ne $owner.StartedTicks) {return $false}
+        $name=Get-PPTraySignalName $scriptPath $process.Id $started
+        $signal=[Threading.EventWaitHandle]::OpenExisting($name)
+        try {return $signal.Set()} finally {$signal.Dispose()}
+    } finally {$process.Dispose()}
+}
+
 function Enable-PPStartup {
     param([Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$AppRoot)
 
@@ -206,5 +248,12 @@ function Enable-PPStartup {
 }
 
 function Disable-PPStartup {
-    Unregister-ScheduledTask -TaskName (Get-PPStartupTaskName) -Confirm:$false -ErrorAction SilentlyContinue
+    $name=Get-PPStartupTaskName
+    try {
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false -ErrorAction Stop
+    } catch {
+        # Already absent is success. Surface access failures before deleting data.
+        if ($_.CategoryInfo.Category -ne [Management.Automation.ErrorCategory]::ObjectNotFound -or
+            $_.Exception -is [Management.Automation.CommandNotFoundException]) {throw}
+    }
 }
