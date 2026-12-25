@@ -12,6 +12,18 @@ permissions:
   contents: read
 
 jobs:
+  shell:
+    name: Linux shell and Clore configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check shell syntax and synthetic Clore configurations
+        shell: bash
+        run: bash Tests/Test-Clore.sh
+
   test:
     name: Windows PowerShell 5.1
     runs-on: windows-latest
