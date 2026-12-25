@@ -355,7 +355,7 @@ Test-Case 'Sign-in startup always uses the UAC bootstrap instead of bypassing ap
 
 Test-Case 'Mine now requests UAC only when needed and cancellation preserves stopped intent' {
     $tokens=$null;$parseErrors=$null
-    $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'PearlPilot.ps1'),[ref]$tokens,[ref]$parseErrors)
+    $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Core\TrayActions.ps1'),[ref]$tokens,[ref]$parseErrors)
     $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Switch-PPMining'},$true)
     $harness=New-Module -ScriptBlock {
         param($Definition)
