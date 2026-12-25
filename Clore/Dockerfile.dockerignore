@@ -1,0 +1,7 @@
+*
+!Clore/
+!Clore/Dockerfile
+!Clore/entrypoint.sh
+!Core/
+!Core/Docker/
+!Core/Docker/cuda-probe.c
