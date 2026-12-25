@@ -4,6 +4,8 @@
 
 PearlPilot is a Windows tray app that builds and manages **Linux WildRig inside Docker**. It handles your payout address, mining policy, temperature protection, live statistics, updates and recovery. No Windows miner, private keys or manual Docker commands are required.
 
+For rented NVIDIA GPUs, see the [standalone WildRig image for Clore.ai](Clore/README.md).
+
 [Get started](#get-started) · [Everyday use](#everyday-use) · [GPU power](#mining-specific-gpu-power-limits) · [Power tuning](#tune-gpu-power) · [Updates](#updates-and-rollback) · [Security](#security-model) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 ## Get started
@@ -56,7 +58,9 @@ PearlPilot's windows use the pearl icon and their own taskbar identity, separate
 
 The tray popup includes a mini-dashboard with hashrate, hottest selected GPU temperature, total selected GPU power and efficiency. Unavailable or stale readings display `—`; heat warnings highlight the temperature.
 
-**Menu** opens on a sidebar-free **Overview** dashboard in one continuous pane. Performance shows hashrate, temperature, a compact utilization/power line, and its chart; Mining shows accepted shares, pool connection, one status line, and its chart. Technical session counters and version details stay off the overview; errors remain visible. The aligned header has one **Settings & Activity** button; the window title supplies the app branding. The combined view contains **Preferences**, **Logs**, and **Tools**, with an Overview button to return. Preferences and Tools pause mining; Logs does not. The overview fits the window without scrollbars or a details button. Long warnings are truncated with their full text available on hover; Logs retains scrolling.
+**Menu** opens on **Overview**. The two charts show hashrate and temperature alongside GPU activity, power, accepted shares and pool connection. Hover over a truncated warning to read it in full. Under **Settings & Activity**, opening **Preferences** or **Tools** pauses mining. You can open **Performance** and **Logs** while mining continues.
+
+During recovery, Overview and the tray show a short reason and the next retry countdown. **Retry mining controller** can interrupt startup backoff or replace an exited worker. Open **Tools** for the full controller message. Cancelling first-run setup leaves sign-in startup unregistered. If a saved setting needs repair, PearlPilot opens Preferences before allowing mining.
 
 Exiting waits for the mining controller to finish cleanup before releasing the tray session. A rapid relaunch can wait up to 30 seconds for the previous controller's backend lock; it does not start a second controller against the same resources.
 
@@ -73,6 +77,16 @@ Heat warnings appear within 5 °C of the configured cutoff and when thermal prot
 The **Performance** section shows heat-stop/restart counters only after a heat event in the current **PearlPilot run**, resetting when the app exits. Heat warnings appear when needed. Cooling statistics remain tracked internally.
 
 - **Heat stops / restarts:** confirmed thermal stops and confirmed mining restarts after cooling. Repeated hot samples and failed starts do not increment these counters.
+
+### Per-GPU readings and daily totals
+
+Open **Settings & Activity → Performance** to see each selected GPU's model, temperature, load, draw and driver. Stale readings disappear. The table below shows the most recent 90 recorded local dates across all sessions and payout settings.
+
+- Mining time and average TH/s use fresh, continuous samples from normal mining sessions. Pauses, tuning runs, restarts and gaps over 15 seconds do not add time.
+- GPU kWh estimates energy by integrating the total power of the selected GPUs. Coverage is the percentage of recorded mining time with usable readings on every selected GPU. Other PC components are excluded.
+- Accepted shares are counted when observed. Missing readings can leave gaps, so use the pool's records for reconciliation.
+
+PearlPilot saves totals in `%LOCALAPPDATA%\PearlPilot\Runtime\daily-performance.json` about once per minute and on clean exit. The file contains no wallet, worker name, pool, GPU identifiers or raw samples. A sudden exit can lose the latest unsaved interval. If the file becomes unreadable, the current session continues in memory and the original file is preserved.
 
 ### Mining chart
 
@@ -91,6 +105,8 @@ All normal stop paths restore and verify the captured limits: activity/unlock, m
 NVML is preferred, with `nvidia-smi` fallback. [NVIDIA documents](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceCommands.html) that power-limit writes require administrator permission and hardware/driver support. PearlPilot uses the existing hidden worker and backend mutex. No Windows service is installed. If an enabled power change is unsupported, denied, or fails readback, mining stays stopped and the UI/log reports the error. Disabling the option permits ordinary mining after any outstanding restoration succeeds.
 
 ### Logs
+
+**Export diagnostics** saves a local text report in the Logs folder and selects it in Explorer. It includes controller state, release versions, validation flags and prerequisite results. The report excludes raw messages, addresses, settings, device identifiers and file paths. Nothing is uploaded. To refresh the prerequisite results, run **Tools → Diagnostics** first.
 
 Select **Settings & Activity → Logs** to display the most recent 150 lines from the selected PearlPilot or WildRig log. It refreshes every two seconds only while visible. Scrolling up pauses automatic following so new entries do not move the entry you are reading; returning to the bottom resumes following. **Refresh** reads immediately, and **Open log folder** opens the source files.
 
@@ -124,6 +140,8 @@ Unlocking or activity stops automatic lock/idle mining. Manual mode overrides or
 `MINING` means the container is running, doing recent positive work and connected to the pool. `STARTING` alone is not success. Share counters are reported separately, and a new image stays on functional probation until an accepted share arrives. Unknown or unavailable statistics remain unavailable; the 60-second average needs sufficient uptime.
 
 ### Tune GPU power
+
+The **Power comparison** chart shows each tested limit, measured draw, average TH/s, TH/s/W, and percentage of the fastest stable rate. It highlights the balanced choice and marks excluded measurements. The same 10 °C cooldown applies to tuning and ordinary mining, even when you switch pages.
 
 **Settings & Activity → Tools → Tune power (~9m)** tests GPU wattage against actual PearlHash throughput. Confirm the prompt to run live mining at five automatically selected caps across the supported range, plus your saved mining cap if different (up to six points). Limits stay within every selected GPU's supported range and never exceed its captured original limit. Multi-GPU runs use the same cap per selected GPU and report aggregate hashrate/power.
 
@@ -167,8 +185,8 @@ References: [official WildRig releases](https://github.com/andru-kun/wildrig-mul
 | Download checksum mismatch | Retry **Update** to fetch the official download again. |
 | Build fails | Open `%LOCALAPPDATA%\PearlPilot\Backend\last-build.log`. Check connectivity to Docker Hub, GitHub and the Ubuntu snapshot, plus Docker disk space. |
 | STARTING persists | Inspect pool/DNS connectivity, payout address, API errors and miner logs. No useful work for 120 seconds triggers bounded recovery. |
-| Repeated failures / ERROR | Correct the cause and choose **Retry**. Recovery backs off and stops after six failures; it never enables a native fallback. |
-| Controller offline / Mine now disabled | Exit and relaunch PearlPilot. Startup waits for any previous controller cleanup. If the controller still exits, inspect `Logs\PearlPilot.log` for startup/lock errors; stale status alone is not proof of an active controller. |
+| Repeated failures / ERROR | Correct the cause and choose **Retry**. Mining failures stop after six attempts. Docker connection outages keep retrying with a capped delay and preserve the mining failure count. A missing image or name conflict requires a fix. |
+| Controller offline / Mine now disabled | Choose **Retry mining controller** in the tray. The new worker waits for any earlier cleanup. If it exits again, check `Logs\PearlPilot.log` for startup or lock errors. |
 | Cooling down / telemetry unavailable | Allow a 10 °C cooldown and verify temperatures for every configured GPU. Check GPU readiness, heat warnings and the temperature chart. Missing or stale GPU temperatures block mining; application log transitions include policy, GPU temperature and telemetry availability. |
 | UAC cancelled / tray never appears | Launch `RunPearlPilot.vbs` again and approve administrator permission for the same Windows account. Cancelling leaves the app and worker stopped. |
 | Power limit unsupported or denied | Check the NVIDIA host driver and the supported wattage range. PearlPilot refuses to mine with an enabled cap it cannot apply and verify; clear the wattage field to opt out after any pending restoration succeeds. |
@@ -189,6 +207,9 @@ There is no compiled Windows app, package manager, Python requirement or separat
 # Same syntax, unit, Windows Forms UI and worker-IPC checks as CI:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Tests\Run-Tests.ps1
 
+# Shell syntax and synthetic Clore configuration checks using Bash:
+bash Tests/Test-Clore.sh
+
 # Build and validate without opening Settings or starting mining:
 # Exit PearlPilot first when using the default per-user data directory.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -NoLaunch
@@ -208,11 +229,16 @@ The regular suite also covers scrollbar overflow and resizing, duration formatti
 | Path | Purpose |
 | --- | --- |
 | `Install.ps1`, `RunPearlPilot.vbs`, `Uninstall.ps1` | Install/update, hidden launch and removal |
-| `PearlPilot.ps1` | Tray lifecycle, background polling coordination, thermal tracking and host mining policy |
-| `Core/PearlPilot.psm1` | Configuration, telemetry/thermal history, administrator startup and Windows integration |
+| `PearlPilot.ps1`, `Core/TrayActions.ps1` | Windows events, tray actions, policy and worker coordination |
+| `Core/PearlPilot.psm1`, `Core/Windows.ps1` | Configuration, application module entry point and Windows integration |
+| `Core/MiningPolicy.ps1`, `Core/GpuTelemetry.ps1` | Session and thermal rules, background GPU polling |
+| `Core/History.ps1`, `Core/Performance.ps1`, `Core/Diagnostics.ps1` | In-memory charts, daily aggregates and local support reports |
 | `Core/Power.ps1`, `Core/NvmlPower.cs` | NVML/SMI power access, durable restoration, power sweep and recommendation helpers |
-| `Core/Backend.psm1`, `Core/BackendWorker.ps1` | Serialized Docker supervision, benchmark execution and worker IPC |
-| `Core/Menu.ps1`, `Core/Dashboard.ps1` | Windows Forms shell, settings, charts and tuning results |
+| `Core/Backend.psm1`, `Core/BackendWorker.ps1`, `Core/Controller.ps1` | Atomic messages, authorization, worker loop and recovery |
+| `Core/DockerRuntime.ps1`, `Core/Installation.ps1` | Container lifecycle, validation, release discovery, upgrades and rollback |
+| `Core/MinerTelemetry.ps1`, `Core/Benchmark.ps1` | WildRig metrics and authorized benchmarks |
+| `Core/Menu.ps1`, `Core/TrayMenu.ps1`, `Core/Overview.ps1` | Windows Forms navigation, tray and dashboard |
+| `Core/*Page.ps1`, `Core/Dashboard.ps1`, `Core/TuningChart.ps1` | Activity views and chart rendering |
 | `Core/Docker/` | Pinned miner image, CUDA probe and container lease supervisor |
 | `Assets/` | Windows tray and desktop shortcut icon |
 | `Tests/` | Regression fixtures, project checks and opt-in hardware smoke test |
@@ -229,7 +255,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Uninstall.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Uninstall.ps1 -DeleteUserData
 ```
 
-Use `-WhatIf` to preview either command. Unrelated Docker resources are left alone. The checkout itself is not deleted.
+Use `-WhatIf` to preview either command. The uninstaller requests a clean shutdown from this checkout's tray and waits for the tray and worker locks. If setup is open or the tray cannot respond, exit PearlPilot and retry. Uninstall preserves unrelated processes, Docker resources and the checkout itself.
 
 ## License
 
