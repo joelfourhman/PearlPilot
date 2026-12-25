@@ -1,6 +1,7 @@
 ﻿Set-StrictMode -Version 2.0
 
 Import-Module (Join-Path $PSScriptRoot 'Backend.psm1') -Force
+. (Join-Path $PSScriptRoot 'Diagnostics.ps1')
 
 function Get-PPDataRoot {
     Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PearlPilot'

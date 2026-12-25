@@ -114,17 +114,24 @@ function Add-PPLogsPage {
     $grid = New-PPMenuGrid 1 @(85,49,0)
     $grid.RowStyles[0].SizeType = 'AutoSize'
     $Page.Controls.Add($grid)
-    $header = New-PPMenuGrid 2 @(0)
+    $header = New-PPMenuGrid 3 @(0)
     $header.AutoSize = $true
     $header.RowStyles[0].SizeType = 'AutoSize'
     $header.ColumnStyles[1].SizeType = 'Absolute'
-    $header.ColumnStyles[1].Width = 112
+    $header.ColumnStyles[1].Width = 174
+    $header.ColumnStyles[2].SizeType = 'Absolute'
+    $header.ColumnStyles[2].Width = 112
     $header.Controls.Add((New-PPMenuHeading '' 'Logs' 'Recent controller and miner messages'),0,0)
+    $export = New-PPMenuButton 'Export diagnostics'
+    $export.Anchor = 'Top,Right'
+    $export.Width = 166
+    $export.Margin = New-Object Windows.Forms.Padding(8,0,0,0)
+    $header.Controls.Add($export,1,0)
     $clear = New-PPMenuButton 'Clear Logs'
     $clear.Anchor = 'Top,Right'
     $clear.Width = 104
     $clear.Margin = New-Object Windows.Forms.Padding(8,0,0,0)
-    $header.Controls.Add($clear,1,0)
+    $header.Controls.Add($clear,2,0)
     $grid.Controls.Add($header,0,0)
     $tools = New-PPMenuGrid 3 @(0)
     $tools.Margin = New-Object Windows.Forms.Padding(0,0,0,10)
@@ -197,6 +204,13 @@ function Add-PPLogsPage {
         if ($Page.Visible) { & $readLog }
     }.GetNewClosure())
     $Page.Add_Disposed({ $timer.Dispose() }.GetNewClosure())
+    $diagnosticsRoot=$dataRoot
+    $export.Add_Click({
+        try {
+            $reportPath=Export-PPDiagnostics -DataRoot $diagnosticsRoot
+            Start-Process explorer.exe -ArgumentList ('/select,' + (ConvertTo-PPArgument $reportPath))
+        } catch { & $showError -Action 'Exporting diagnostics' -Exception $_.Exception }
+    }.GetNewClosure())
     $open.Add_Click({
         try { Start-Process explorer.exe -ArgumentList (ConvertTo-PPArgument $logRoot) }
         catch { & $showError -Action 'Opening logs' -Exception $_.Exception }

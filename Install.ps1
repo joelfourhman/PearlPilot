@@ -16,7 +16,7 @@ foreach ($relative in @(
     'PearlPilot.ps1', 'RunPearlPilot.vbs', 'Assets\PearlPilot.ico',
     'Core\PearlPilot.psm1', 'Core\Menu.ps1', 'Core\Dashboard.ps1', 'Core\Backend.psm1', 'Core\BackendWorker.ps1',
     'Core\Controller.ps1', 'Core\DockerRuntime.ps1', 'Core\Installation.ps1', 'Core\MinerTelemetry.ps1', 'Core\Benchmark.ps1',
-    'Core\Windows.ps1', 'Core\MiningPolicy.ps1', 'Core\GpuTelemetry.ps1', 'Core\History.ps1',
+    'Core\Windows.ps1', 'Core\MiningPolicy.ps1', 'Core\GpuTelemetry.ps1', 'Core\History.ps1', 'Core\Diagnostics.ps1',
     'Core\TrayMenu.ps1', 'Core\Overview.ps1', 'Core\SettingsPage.ps1', 'Core\MaintenancePage.ps1', 'Core\LogsPage.ps1',
     'Core\TrayActions.ps1',
     'Core\Power.ps1', 'Core\NvmlPower.cs', 'Core\Docker\Dockerfile', 'Core\Docker\cuda-probe.c', 'Core\Docker\supervisor.sh'
