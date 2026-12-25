@@ -356,3 +356,4 @@ function Show-PPMenu {
 . (Join-Path $PSScriptRoot 'LogsPage.ps1')
 
 . (Join-Path $PSScriptRoot 'Dashboard.ps1')
+. (Join-Path $PSScriptRoot 'TuningChart.ps1')

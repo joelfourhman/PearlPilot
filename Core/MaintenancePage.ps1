@@ -1,9 +1,10 @@
 ﻿function Add-PPBackendPage {
     param($Page, [string]$PanelId)
-    $grid = New-PPMenuGrid 1 @(85,114,46,0)
-    $grid.RowStyles[0].SizeType = 'AutoSize'
+    $grid = New-PPMenuGrid 1 @(40,114,46,0)
     $Page.Controls.Add($grid)
-    $grid.Controls.Add((New-PPMenuHeading '' 'Maintenance' 'Diagnostics and recovery · mining pauses while these tools are open'),0,0)
+    $heading=New-PPMenuLabel 'Maintenance' 16 'Text' -Bold -Tight
+    $heading.Dock='Fill'
+    $grid.Controls.Add($heading,0,0)
     $versions = New-PPMenuGrid 3 @(0)
     $installed = New-PPMenuMetric 'INSTALLED' 'Docker WildRig'
     $available = New-PPMenuMetric 'AVAILABLE' 'Checks automatically'
@@ -52,13 +53,16 @@
     $details = New-PPMenuDetails 'Diagnostics & tuning results'
     $details.Text.Font=New-Object Drawing.Font('Consolas',10)
     $details.Text.Text = 'Waiting for the mining controller.'
-    $grid.Controls.Add($details.Card,0,3)
-    [pscustomobject]@{ Installed=$installed; Available=$available; Operation=$operation; Details=$details.Text; Buttons=$buttonMap }
+    $comparison=New-PPTuningComparison $details.Card
+    $grid.Controls.Add($comparison.Grid,0,3)
+    [pscustomobject]@{ Installed=$installed; Available=$available; Operation=$operation; Details=$details.Text; Buttons=$buttonMap; Comparison=$comparison }
 }
 
 function Update-PPBackendPage {
     param($Page, $Snapshot, [string]$UnavailableStatus)
+    $comparison=Get-PPOption $Page 'Comparison'
     if (-not $Snapshot) {
+        Update-PPTuningComparison $comparison $null
         foreach ($card in @($Page.Installed,$Page.Available,$Page.Operation)) { Set-PPMenuText $card.Value '—' }
         Set-PPMenuText $Page.Available.Hint 'Checks automatically'
         $Page.Available.Hint.ForeColor = $script:menuColors.Muted
@@ -89,6 +93,10 @@ function Update-PPBackendPage {
         }
     }
     Set-PPMenuText $Page.Operation.Value $state
+    $recovery=Get-PPRecoveryDetail $Snapshot
+    if ($Page.Operation.PSObject.Properties['Hint']) {
+        Set-PPMenuText $Page.Operation.Hint $(if ($recovery) {$recovery} else {'Mining pauses on this page'})
+    }
     $lines = @()
     if ($Snapshot.Error) { $lines += @('Controller message',$Snapshot.Error,'') }
     if ($Snapshot.Operation -in @('Benchmark','Tune') -and $Snapshot.Telemetry) {
@@ -112,13 +120,11 @@ function Update-PPBackendPage {
         }
     }
     $tunePath=Join-Path $dataRoot 'Backend\power-tuning.json'
+    $chartReport=$null
     if (Test-Path -LiteralPath $tunePath) {
         try {
             $report=Read-PPJson $tunePath
-            $lines += @('GPU power tune - '+$report.Status,'Power cap     Average TH/s     Actual W     TH/s/W     Stability')
-            foreach($row in $report.Results) {
-                $lines += ('{0,6:N0} W     {1,10:N1}     {2,8:N1}     {3,6:N3}     {4}' -f $row.Profile.Watts,($row.AverageHashrate/1e12),$row.AveragePowerWatts,($row.HashesPerWatt/1e12),$(if($row.Stable){'Stable'}else{'Excluded'}))
-            }
+            $lines += 'GPU power tune - '+$report.Status
             if ($report.Recommendation) {
                 $r=$report.Recommendation
                 $lines += @('',('Balanced: {0:N0} W - {1:P1} of best hashrate' -f $r.BalancedWatts,$r.RetainedHashrate),
@@ -131,9 +137,11 @@ function Update-PPBackendPage {
             }
             if ($report.Error) {$lines += $report.Error}
             if ($report.RestorationPending) {$lines += 'Original wattage restoration is pending. Check the controller error before mining again.'}
+            $chartReport=$report
             $lines += ''
         } catch {$lines += 'Power tuning results are temporarily unavailable.'}
     }
+    Update-PPTuningComparison $comparison $chartReport
     $benchmarkPath = Join-Path $dataRoot 'Backend\benchmark.json'
     if (Test-Path -LiteralPath $benchmarkPath) {
         try {
