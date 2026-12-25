@@ -37,7 +37,7 @@ function Invoke-PPCommand {
 function Invoke-PPDocker {
     param([string[]]$Arguments, [int]$TimeoutSeconds=15, [switch]$AllowFailure)
     $docker = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $docker) { throw 'DOCKER_UNAVAILABLE: Install Docker Desktop and enable its WSL2 Linux backend.' }
+    if (-not $docker) { throw 'Install Docker Desktop and enable its WSL2 Linux backend.' }
     try {
         $result = Invoke-PPCommand -File $docker.Source -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
     } catch {
@@ -47,7 +47,9 @@ function Invoke-PPDocker {
         throw
     }
     if (-not $AllowFailure -and $result.ExitCode -ne 0) {
-        throw ('Docker failed: ' + $result.Error.Trim() + ' ' + $result.Output.Trim())
+        $detail=($result.Error.Trim() + ' ' + $result.Output.Trim()).Trim()
+        if (Test-PPDockerUnavailable $detail) {throw "DOCKER_UNAVAILABLE: $detail"}
+        throw "Docker failed: $detail"
     }
     $result
 }
@@ -146,13 +148,23 @@ function Get-PPContainerCreateArgs {
         '--publish','127.0.0.1::3333','--stop-timeout','10',$Image) + $MinerArguments + @('--api-port','3333')
 }
 
+function Assert-PPMiningAuthorized {
+    param([scriptblock]$CanStart)
+    if (-not (& $CanStart)) {
+        throw [OperationCanceledException]::new('Mining policy or settings changed during preparation or supervision. Mining cancelled.')
+    }
+}
+
 function Start-PPDockerMiner {
-    param($Identity, $Configuration, $Installation)
+    param($Identity, $Configuration, $Installation, [scriptblock]$CanStart={ $true })
     Assert-PPInstallationImage $Identity $Installation
     $argv = @(Get-PPMiningArgv $Configuration $Installation.Help)
     Stop-PPDockerMiner $Identity -Remove
     [void](Invoke-PPDocker (Get-PPContainerCreateArgs $Identity $Installation.Image $argv))
+    # Inspection, cleanup and creation can outlast the tray heartbeat.
+    Assert-PPMiningAuthorized $CanStart
     [void](Invoke-PPDocker @('container','start',$Identity.Name))
+    Assert-PPMiningAuthorized $CanStart
     Get-PPOwnedContainer $Identity
 }
 

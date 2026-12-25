@@ -3,6 +3,10 @@ param([Parameter(Mandatory=$true)][int]$ParentId, [Parameter(Mandatory=$true)][s
     [Parameter(Mandatory=$true)][string]$DataRoot)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference='Stop'
+trap {
+    try {Write-PPLog -DataRoot $DataRoot -Message ('Mining controller fatal error: '+$_.Exception.ToString()+' at '+$_.ScriptStackTrace)} catch { }
+    break
+}
 Import-Module (Join-Path $PSScriptRoot 'PearlPilot.psm1') -Force
 $identity=Get-PPBackendIdentity $DataRoot
 $mutex=New-Object Threading.Mutex($false,"Local\PearlPilotBackend-$($identity.Owner)")
@@ -28,12 +32,16 @@ $runtime=Join-Path $DataRoot 'Runtime'
 $statusPath=Join-Path $runtime 'backend-status.json'
 $intentPath=Join-Path $runtime 'backend-intent.json'
 $state=New-PPControllerState
+$workerThermal=New-PPThermalState
 $lastAutomaticVersion=''
 $recoveryPath=Join-Path $runtime 'backend-recovery.json'
 if (Test-Path -LiteralPath $recoveryPath) {
     try {
         $saved=Get-Content -LiteralPath $recoveryPath -Raw | ConvertFrom-Json
         $state.Failures=[int]$saved.Failures; $state.NextAttemptUtc=[DateTime]::Parse($saved.NextAttemptUtc).ToUniversalTime(); $state.LastError=$saved.Error
+        $priorFailures=$state.Failures
+        if (Test-PPDockerUnavailable $state.LastError) {$state.State='DOCKER_UNAVAILABLE'; $priorFailures=0}
+        $state.MiningFailures=[int](Get-PPOption $saved 'MiningFailures' $priorFailures)
         $lastAutomaticVersion=[string](Get-PPOption $saved 'AutomaticVersion' '')
     } catch { }
 }
@@ -52,25 +60,47 @@ function Publish-Status {
         $script:lastPublishedState=$state.State; $script:lastPublishedError=$state.LastError
         $script:lastPublishedPolicy=$policy
     }
-    Write-PPJson $recoveryPath ([pscustomobject]@{ Failures=$state.Failures; NextAttemptUtc=$state.NextAttemptUtc.ToString('o'); Error=$state.LastError; AutomaticVersion=$lastAutomaticVersion })
+    Write-PPJson $recoveryPath ([pscustomobject]@{ Failures=$state.Failures; MiningFailures=$state.MiningFailures;
+        NextAttemptUtc=$state.NextAttemptUtc.ToString('o'); Error=$state.LastError; AutomaticVersion=$lastAutomaticVersion })
     $installed=Read-PPInstallation $DataRoot
     Write-PPJson $statusPath ([pscustomobject]@{ UpdatedUtc=[DateTime]::UtcNow.ToString('o'); State=$state.State; Backend=$state.Backend;
         Desired=$state.Desired; Error=$state.LastError; Failures=$state.Failures; NextAttemptUtc=$state.NextAttemptUtc.ToString('o');
-        IntentUpdatedUtc=(Get-PPOption $intent 'UpdatedUtc');
+        IntentUpdatedUtc=(Get-PPOption $intent 'UpdatedUtc'); Cooling=(-not $workerThermal.Safe);
+        ThermalTripUtc=$workerThermal.TripUtc.ToString('o');
         PolicyStatus=$policy; TemperatureC=(Get-PPOption $intent 'TemperatureC'); TelemetryAvailable=(Get-PPOption $intent 'TelemetryAvailable');
         PowerStatus=$state.PowerStatus; Telemetry=$state.LastTelemetry; Installed=$installed; Available=$available; Operation=$operation; Diagnostics=$diagnostics })
 }
 $powerStartupReady=$false
+$powerStartupAttempted=$false
 try {
     while (Test-PPOwnedProcess -ProcessId $ParentId -StartedUtc ([DateTime]::Parse($ParentStartedUtc))) {
         try {
             if (-not $powerStartupReady) {
+                # Docker normally starts after the sign-in task. Startup cleanup
+                # must wait without rapidly consuming the recovery budget.
+                if ($powerStartupAttempted -and $state.Failures -gt 0) {
+                    $intent=if (Test-Path -LiteralPath $intentPath) {Read-PPJson $intentPath}
+                    $directive=Get-PPStartupDirective $state $intent $runtime
+                    if ($directive -eq 'Exit') {break}
+                    if ($directive -eq 'Wait') {
+                        Publish-Status
+                        Start-Sleep -Seconds 2
+                        continue
+                    }
+                    if ($directive -eq 'Retry') {
+                        $state.Failures=0; $state.MiningFailures=0; $state.NextAttemptUtc=[DateTime]::MinValue; $state.LastError=''
+                    }
+                }
                 # Recover before requests, backoff, or accepting mining intent.
+                $powerStartupAttempted=$true
                 if (Test-Path -LiteralPath (Join-Path $DataRoot 'Runtime\gpu-power-recovery.json')) {Write-PPPowerEvent $DataRoot 'GPU power crash recovery: stopping inherited miner and restoring original limits.'}
                 try {Stop-PPControllerMiner $state $DataRoot} finally {
                     try {Restore-PPMiningPower $DataRoot -Recovery} finally {Repair-PPInterruptedPowerTune $DataRoot}
                 }
                 $powerStartupReady=$true
+                $state.Reconciled=$true
+                $state.Backend='Docker'
+                Reset-PPDockerRecovery $state
             }
             if (-not (Test-Path -LiteralPath $intentPath)) { Start-Sleep -Milliseconds 200; continue }
             $intent=Read-PPJson $intentPath
@@ -79,6 +109,11 @@ try {
             # Release the backend lock before the tray process exits, so a quick
             # relaunch cannot race this worker's final container cleanup.
             if ($fresh -and -not $intent.ShouldMine -and $intent.Status -eq 'PearlPilot exited') { break }
+            $authorized=Test-PPMiningAuthorization $intent $workerThermal
+            if ($intent.ShouldMine -and -not $authorized) {
+                $intent.ShouldMine=$false
+                $intent.Status=if (-not $workerThermal.Safe) {'Cooling down'} else {'GPU telemetry or mining permission unavailable'}
+            }
             Update-PPReleasePoller $releasePoller
             if ($releasePoller.Available) { $available=$releasePoller.Available }
             $request=$null
@@ -87,6 +122,7 @@ try {
                 # Consume malformed requests too, so one broken file cannot
                 # permanently block lifecycle supervision or the request queue.
                 try { $request=Read-PPJson $requests[0].FullName }
+                catch {Write-PPLog -DataRoot $DataRoot -Message ('Discarding invalid backend request: '+$_.Exception.Message)}
                 finally { Remove-Item -LiteralPath $requests[0].FullName -Force }
             } elseif (Test-PPAutomaticUpdateDue $intent $state $available $lastAutomaticVersion) {
                 $installed=Read-PPInstallation $DataRoot
@@ -96,7 +132,13 @@ try {
                 }
             }
             if ($request) {
-                Assert-PPBackendRequest $request $intent
+                try {Assert-PPBackendRequest $request $intent}
+                catch {
+                    # Requests left over from sign-in must not replace a Docker
+                    # availability error or consume the miner's crash budget.
+                    Write-PPLog -DataRoot $DataRoot -Message ('Discarding invalid backend request: '+$_.Exception.Message)
+                    continue
+                }
                 if ($intent.ShouldMine -and $request.Action -in @('Install','Rollback')) {
                     $state.LastError='Stop mining before installing or rolling back a version.'; Publish-Status; continue
                 }
@@ -119,10 +161,7 @@ try {
                         'Install' {
                             $candidate=Install-PPDockerWildRig $DataRoot ([string]$request.Version) -UpdateOnly
                             if (-not $candidate) { break }
-                            $diagnostics=Test-PPDockerPrerequisites $DataRoot $candidate.Image -SkipPoolCheck
-                            if (-not $diagnostics.Ready) { throw (($diagnostics.Checks | Where-Object { -not $_.Ready } | ForEach-Object { $_.Detail }) -join "`n") }
-                            $candidate.GpuValidated=$true
-                            Set-PPActiveInstallation $DataRoot $candidate
+                            $diagnostics=Complete-PPInstallation $DataRoot $candidate
                             try { Remove-PPObsoleteResources $DataRoot }
                             catch {
                                 try { Write-PPLog -DataRoot $DataRoot -Message "WildRig $($candidate.Version) installed. Old resource cleanup failed: $($_.Exception.Message)" }
@@ -145,18 +184,22 @@ try {
                             $benchmarkFunction=if ($request.Action -eq 'Tune') {'Invoke-PPPowerTune'} else {'Invoke-PPBenchmark'}
                             $installed=Read-PPInstallation $DataRoot
                             if (-not $installed) {throw 'Install a validated backend before benchmarking.'}
-                            [void](& $benchmarkFunction $DataRoot $intent.Configuration $installed -Authorized -Cancelled {
+                            if (-not (Test-PPMiningAuthorization $intent $workerThermal -ForBenchmark)) {
+                                throw 'Wait for fresh GPU readings and thermal recovery before tuning.'
+                            }
+                            [void](& $benchmarkFunction $DataRoot $intent.Configuration $installed -Authorized -ThermalState $workerThermal -Cancelled {
                                 if (-not (Test-PPOwnedProcess -ProcessId $ParentId -StartedUtc ([DateTime]::Parse($ParentStartedUtc)))) {return $true}
                                 if (Test-PPPowerTuneCancelRequest $DataRoot $benchmarkPanelId $benchmarkStartedUtc) {return $true}
                                 $current=Read-PPJson $intentPath
                                 (($current.Status -ne 'Backend panel open') -or $current.ShouldMine -or
                                     (Get-PPOption $current 'PanelId') -cne $benchmarkPanelId -or
-                                    (Get-PPMiningPowerSignature $current.Configuration) -ne $benchmarkConfiguration -or -not (Test-PPFreshTimestamp $current.UpdatedUtc))
+                                    (Get-PPMiningPowerSignature $current.Configuration) -ne $benchmarkConfiguration -or
+                                    -not (Test-PPMiningAuthorization $current $workerThermal -ForBenchmark))
                             } -Progress {param($Sample) $state.LastTelemetry=$Sample; Publish-Status})
                         }
                         default { throw 'Unknown backend operation.' }
                     }
-                    $state.Failures=0; $state.NextAttemptUtc=[DateTime]::MinValue; $state.State='STOPPED'
+                    $state.Failures=0; $state.MiningFailures=0; $state.NextAttemptUtc=[DateTime]::MinValue; $state.State='STOPPED'
                 } catch {
                     if ($_.Exception.Message -like 'Benchmark cancelled*') {$state.LastError='';$state.State='STOPPED'}
                     else {$state.LastError=$_.Exception.Message;$state.State='ERROR'}
@@ -170,20 +213,27 @@ try {
             $state=Invoke-PPControllerTick $state $intent $DataRoot -CanStart {
                 $current=Read-PPJson $intentPath
                 (Test-PPOwnedProcess -ProcessId $ParentId -StartedUtc ([DateTime]::Parse($ParentStartedUtc))) -and
-                    (Test-PPFreshTimestamp $current.UpdatedUtc) -and $current.ShouldMine -and
+                    (Test-PPMiningAuthorization $current $workerThermal) -and
                     (Get-PPMiningPowerSignature $current.Configuration) -eq $expectedPowerSignature
             }
             Publish-Status
         } catch {
             $failure=$_.Exception.Message
-            try {Stop-PPControllerMiner $state $DataRoot} catch {$failure+=' Cleanup: '+$_.Exception.Message}
+            if (-not $state.StopPending) {
+                try {Stop-PPControllerMiner $state $DataRoot} catch {$failure+=' Cleanup: '+$_.Exception.Message}
+            }
             Set-PPRecovery $state $failure
             try { Publish-Status } catch { }
         }
         Start-Sleep -Seconds 2
     }
 } finally {
-    try { Stop-PPControllerMiner $state $DataRoot; $state.State='STOPPED'; Publish-Status } catch { }
+    $state.Desired=$false
+    try { Stop-PPControllerMiner $state $DataRoot; $state.State='STOPPED'; Publish-Status }
+    catch {
+        $state.State='ERROR'; $state.LastError='Shutdown cleanup failed: '+$_.Exception.Message
+        try {Publish-Status} catch { }
+    }
     try { Stop-PPReleasePoller $releasePoller }
     finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }

@@ -239,9 +239,34 @@ function Read-PPInstallation {
 function Set-PPActiveInstallation {
     param([string]$DataRoot, $Installation, [switch]$Rollback)
     $active = Read-PPInstallation $DataRoot
-    if ($active -and $active.Image -eq $Installation.Image) { return }
+    if ($active -and $active.Image -eq $Installation.Image) {
+        # A successful smoke test can promote the current image. Rebuilding the
+        # same image must not erase previous validation or rotate the backup.
+        $changed=$false
+        foreach ($flag in @('GpuValidated','MiningValidated')) {
+            if ((Get-PPOption $Installation $flag $false) -and -not (Get-PPOption $active $flag $false)) {
+                $active | Add-Member NoteProperty $flag $true -Force
+                $changed=$true
+            }
+        }
+        if ($changed) {Write-PPJson (Join-Path $DataRoot 'Backend\active.json') $active}
+        return
+    }
     if ($active -and (-not $Rollback) -and $active.MiningValidated) { Write-PPJson (Join-Path $DataRoot 'Backend\previous.json') $active }
     Write-PPJson (Join-Path $DataRoot 'Backend\active.json') $Installation
+}
+
+function Complete-PPInstallation {
+    param([string]$DataRoot,$Candidate)
+    Assert-PPInstallationImage (Get-PPBackendIdentity $DataRoot) $Candidate
+    $checks=Test-PPDockerPrerequisites $DataRoot $Candidate.Image -SkipPoolCheck
+    if (-not $checks.Ready) {
+        throw (($checks.Checks | Where-Object {-not $_.Ready} | ForEach-Object {$_.Check+': '+$_.Detail}) -join [Environment]::NewLine)
+    }
+    $Candidate.GpuValidated=$true
+    Write-PPJson (Join-Path $DataRoot 'Backend\candidate.json') $Candidate
+    Set-PPActiveInstallation $DataRoot $Candidate
+    $checks
 }
 
 function Remove-PPObsoleteResources {

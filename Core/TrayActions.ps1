@@ -3,7 +3,9 @@
     $panelId = if ($Status -eq 'Backend panel open' -and $script:menuWindow) { $script:menuWindow.PanelId } else { '' }
     Write-PPJson $intentPath ([pscustomobject]@{ UpdatedUtc=[DateTime]::UtcNow.ToString('o'); Configuration=$script:configuration;
         ShouldMine=($ShouldMine -and -not $script:userStopped); Status=$Status; PanelId=$panelId;
-        TemperatureC=$script:temperatureC; TelemetryAvailable=$script:telemetryAvailable })
+        TemperatureC=$script:temperatureC; TelemetryAvailable=$script:telemetryAvailable;
+        GpuSampleUtc=(Get-PPOption $script:gpuSnapshot 'UpdatedUtc'); SampleGpuList=(Get-PPOption $script:gpuSnapshot 'GpuList');
+        ThermalSafe=$script:thermalSafe; Suspended=$script:suspended })
 }
 
 function Start-PPBackendWorker {
@@ -15,8 +17,27 @@ function Start-PPBackendWorker {
     $start.FileName=Get-PPWindowsPowerShellPath
     $start.Arguments=(@($arguments | ForEach-Object { ConvertTo-PPArgument $_ }) -join ' ')
     $start.UseShellExecute=$false; $start.CreateNoWindow=$true
-    $script:backendWorker=[Diagnostics.Process]::Start($start)
-    if ($script:manualMining -or $RestartParentId -gt 0) {
+    $replacement=Start-PPWorkerProcess $start
+    if (-not $replacement) {throw 'Windows did not start the mining controller.'}
+    $previousWorker=$script:backendWorker
+    $script:backendWorker=$replacement
+    $script:backendStatus=$null
+    if ($previousWorker) {$previousWorker.Dispose()}
+}
+
+function Start-PPWorkerProcess {
+    param([Diagnostics.ProcessStartInfo]$StartInfo)
+    [Diagnostics.Process]::Start($StartInfo)
+}
+
+function Complete-PPTrayStartup {
+    # A UAC bootstrap is also used at sign-in. Only an explicit manual launch
+    # should reset recovery, after any required settings have been saved.
+    $script:userStopped=[bool]$configuration.UserStopped
+    if ($script:manualMining) {
+        $script:userStopped=$false
+        $configuration.UserStopped=$false
+        Save-PPConfiguration $configuration
         Send-PPBackendRequest $dataRoot 'Retry'
     }
 }

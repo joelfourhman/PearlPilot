@@ -229,5 +229,9 @@ Write-Host ''
 . (Join-Path $testRoot 'Dashboard.Tests.ps1')
 . (Join-Path $testRoot 'Power.Tests.ps1')
 . (Join-Path $testRoot 'PowerTune.Tests.ps1')
+# Each feature suite uses a fresh child scope for its test doubles.
+foreach ($suite in @('WorkerRecovery','Controller','Authorization')) {
+    & { . (Join-Path $testRoot ($suite+'.Tests.ps1')) }
+}
 Write-Host "Result: $passed passed, $failed failed"
 if ($failed -gt 0) { exit 1 }

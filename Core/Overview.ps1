@@ -171,6 +171,8 @@ function Update-PPStatisticsPage {
     }
     if ($UnavailableStatus -like 'ERROR:*') { $status = 'Controller offline'; $statusTone = 'Warning'; $statusBackground = 'WarningSoft' }
     $statusText=if ($Snapshot -and $Policy) { $Policy } else { $status }
+    $recovery=Get-PPRecoveryDetail $Snapshot $NowUtc
+    if ($recovery) {$statusText=$recovery}
     if ($UnavailableStatus -like 'ERROR:*') { $statusText='Controller offline' }
     Set-PPMenuText $Page.Status $statusText
     $Page.Status.ForeColor = $script:menuColors[$statusTone]

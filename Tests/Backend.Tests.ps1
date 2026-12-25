@@ -5,7 +5,6 @@ $backendOutput=Join-Path $testRoot ('.test-output\backend-'+[guid]::NewGuid().To
 [void](New-Item -ItemType Directory -Path $backendOutput -Force)
 [void](New-Item -ItemType Directory -Path (Join-Path $backendOutput 'Backend') -Force)
 [void](New-Item -ItemType Directory -Path (Join-Path $backendOutput 'Runtime') -Force)
-& $backendModule {param($Path) $script:testData=$Path} $backendOutput
 
 function Assert-Throws {
     param([scriptblock]$Body, [string]$Pattern='.')
@@ -55,7 +54,11 @@ Test-Case 'Explicit version pins are validated before any HTTP request' {
 }
 Test-Case 'Release cache prevents repeated GitHub requests' {
     Write-PPJson (Join-Path $backendOutput 'release-latest.json') (New-TestRelease)
-    $asset=Get-PPWildRigRelease $backendOutput
+    $asset=& $backendModule {
+        param($Path)
+        function Invoke-RestMethod {throw 'Unexpected release download.'}
+        Get-PPWildRigRelease $Path
+    } $backendOutput
     Assert-True ($asset.Version -eq '0.51.8')
 }
 Test-Case 'Update skips releases that are already installed or older' {
@@ -65,24 +68,28 @@ Test-Case 'Update skips releases that are already installed or older' {
     Write-PPJson (Join-Path $cache 'release-0.51.8.json') (New-TestRelease)
     foreach ($version in @('0.51.8','0.52.1')) {
         Write-PPJson (Join-Path $cache 'active.json') ([pscustomobject]@{Version=$version})
-        Assert-True ($null -eq (Install-PPDockerWildRig $target '0.51.8' -UpdateOnly))
+        $candidate=& $backendModule {
+            param($Path)
+            function Invoke-RestMethod {throw 'Unexpected release download.'}
+            function Invoke-WebRequest {throw 'Unexpected archive download.'}
+            function Invoke-PPDocker {throw 'Unexpected Docker operation.'}
+            Install-PPDockerWildRig $Path '0.51.8' -UpdateOnly
+        } $target
+        Assert-True ($null -eq $candidate)
     }
 }
 Test-Case 'Explicit latest installation refreshes upstream metadata before downloading' {
     $result=& $backendModule {
-        $original=(Get-Command Get-PPWildRigRelease).ScriptBlock
-        try {
-            $script:requestedVersion=''; $script:refreshed=$false
-            function script:Get-PPWildRigRelease {
-                param($CacheRoot,$Version,[switch]$Refresh)
-                $script:requestedVersion=$Version; $script:refreshed=[bool]$Refresh
-                throw 'Stopped after release lookup'
-            }
-            $message=''
-            try {Install-PPDockerWildRig $script:testData} catch {$message=$_.Exception.Message}
-            [pscustomobject]@{Version=$script:requestedVersion;Refreshed=$script:refreshed;Error=$message}
-        } finally {Set-Item Function:script:Get-PPWildRigRelease $original}
-    }
+        param($Path)
+        $lookup=[pscustomobject]@{Version='';Refreshed=$false;Error=''}
+        function Get-PPWildRigRelease {
+            param($CacheRoot,$Version,[switch]$Refresh)
+            $lookup.Version=$Version; $lookup.Refreshed=[bool]$Refresh
+            throw 'Stopped after release lookup'
+        }
+        try {Install-PPDockerWildRig $Path} catch {$lookup.Error=$_.Exception.Message}
+        $lookup
+    } $backendOutput
     Assert-True ($result.Version -eq 'latest' -and $result.Refreshed -and $result.Error -match 'Stopped after release lookup')
 }
 Test-Case 'Archive verification checks size, SHA256, gzip, and safe ELF extraction' {
@@ -111,25 +118,20 @@ Test-Case 'A cold install downloads and checks the archive before staging Docker
     Write-PPJson (Join-Path $cache 'release-0.51.8.json') $release
     & $backendModule {
         param($Target)
-        $docker=(Get-Command Invoke-PPDocker).ScriptBlock
-        try {
-            function script:Invoke-WebRequest {
-                param([switch]$UseBasicParsing,$Uri,$OutFile,$TimeoutSec,$Headers)
-                Copy-Item -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $OutFile)) 'fixture.tar.gz') -Destination $OutFile
-            }
-            function script:Invoke-PPDocker {
-                param($Arguments,$TimeoutSeconds,[switch]$AllowFailure)
-                if ($Arguments[0] -ne 'build' -or ($Arguments -join ' ') -notmatch 'WILDRIG_SHA256=[a-f0-9]{64}') {
-                    throw 'Unexpected build arguments.'
-                }
-                throw 'Reached Docker build with a verified archive.'
-            }
-            try { Install-PPDockerWildRig $Target '0.51.8'; throw 'Expected to stage Docker build.' }
-            catch { if ($_.Exception.Message -ne 'Reached Docker build with a verified archive.') { throw } }
-        } finally {
-            Remove-Item Function:script:Invoke-WebRequest
-            Set-Item Function:script:Invoke-PPDocker $docker
+        function Invoke-RestMethod {throw 'Unexpected release download.'}
+        function Invoke-WebRequest {
+            param([switch]$UseBasicParsing,$Uri,$OutFile,$TimeoutSec,$Headers)
+            Copy-Item -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $OutFile)) 'fixture.tar.gz') -Destination $OutFile
         }
+        function Invoke-PPDocker {
+            param($Arguments,$TimeoutSeconds,[switch]$AllowFailure)
+            if ($Arguments[0] -ne 'build' -or ($Arguments -join ' ') -notmatch 'WILDRIG_SHA256=[a-f0-9]{64}') {
+                throw 'Unexpected build arguments.'
+            }
+            throw 'Reached Docker build with a verified archive.'
+        }
+        try { Install-PPDockerWildRig $Target '0.51.8'; throw 'Expected to stage Docker build.' }
+        catch { if ($_.Exception.Message -ne 'Reached Docker build with a verified archive.') { throw } }
     } $target
 }
 Test-Case 'Archives reject traversal, absolute paths, ADS, symlinks and truncation' {
@@ -333,22 +335,17 @@ Test-Case 'Installation metadata cannot escape its supported slots' {
     Assert-Throws {Read-PPInstallation $backendOutput '..\config'} 'ValidateSet|does not belong'
 }
 
-$coreModule=Get-Module PearlPilot
 Test-Case 'Configuration migration preserves existing and unknown preferences' {
-    $savedDataRoot=& $coreModule { (Get-Command Get-PPDataRoot).ScriptBlock }
-    try {
-        & $coreModule {param($Path) $script:fixtureDataRoot=$Path; function script:Get-PPDataRoot {$script:fixtureDataRoot} } (Join-Path $backendOutput 'config')
-        $configRoot=Initialize-PPDataRoot
-        Write-PPJson (Join-Path $configRoot 'config.json') ([pscustomobject]@{Backend='Native';WildRigVersion='latest';Wallet=$configuration.Wallet;WorkerName='saved-worker';UserStopped=$true;CustomSetting=[pscustomobject]@{Nested='keep'}})
-        $merged=Get-PPConfiguration
-        Assert-True ($merged.WorkerName -eq 'saved-worker' -and $merged.UserStopped -and $merged.Backend -eq 'Docker')
-        Assert-True ($merged.WildRigVersion -eq 'latest' -and -not $merged.AutomaticUpdates)
-        Save-PPConfiguration $merged
-        $saved=Get-Content (Join-Path $configRoot 'config.json') -Raw | ConvertFrom-Json
-        Assert-True ($saved.CustomSetting.Nested -eq 'keep')
-        '{broken-json' | Set-Content -LiteralPath (Join-Path $configRoot 'config.json')
-        Assert-Throws {Get-PPConfiguration} 'Cannot read saved settings'
-    } finally { & $coreModule {param($Body) Set-Item Function:script:Get-PPDataRoot $Body} $savedDataRoot }
+    $configRoot=Initialize-PPDataRoot -DataRoot (Join-Path $backendOutput 'config')
+    Write-PPJson (Join-Path $configRoot 'config.json') ([pscustomobject]@{Backend='Native';WildRigVersion='latest';Wallet=$configuration.Wallet;WorkerName='saved-worker';UserStopped=$true;CustomSetting=[pscustomobject]@{Nested='keep'}})
+    $merged=Get-PPConfiguration -DataRoot $configRoot
+    Assert-True ($merged.WorkerName -eq 'saved-worker' -and $merged.UserStopped -and $merged.Backend -eq 'Docker')
+    Assert-True ($merged.WildRigVersion -eq 'latest' -and -not $merged.AutomaticUpdates)
+    Save-PPConfiguration $merged -DataRoot $configRoot
+    $saved=Get-Content (Join-Path $configRoot 'config.json') -Raw | ConvertFrom-Json
+    Assert-True ($saved.CustomSetting.Nested -eq 'keep')
+    '{broken-json' | Set-Content -LiteralPath (Join-Path $configRoot 'config.json')
+    Assert-Throws {Get-PPConfiguration -DataRoot $configRoot} 'Cannot read saved settings'
 }
 Test-Case 'An isolated first installation can save settings without a preexisting wallet or cache' {
     $fresh=Join-Path $backendOutput 'empty-install'
@@ -390,7 +387,8 @@ Test-Case 'Real worker IPC handles lock handoff, startup, stop, stale heartbeat 
     $cfg.Configured=$true
     $intentFile=Join-Path $workerRoot 'Runtime\backend-intent.json'
     $statusFile=Join-Path $workerRoot 'Runtime\backend-status.json'
-    $intent=[pscustomobject]@{Configuration=$cfg;ShouldMine=$true;Status='Manual mining';UpdatedUtc=[DateTime]::UtcNow.ToString('o');TemperatureC=71;TelemetryAvailable=$true}
+    $intent=[pscustomobject]@{Configuration=$cfg;ShouldMine=$true;Status='Manual mining';UpdatedUtc=[DateTime]::UtcNow.ToString('o');TemperatureC=71;TelemetryAvailable=$true;
+        GpuSampleUtc=[DateTime]::UtcNow.ToString('o'); SampleGpuList=$cfg.GpuList; ThermalSafe=$true; Suspended=$false}
     Write-PPJson $intentFile $intent
     $parent=Get-Process -Id $PID
     $start=New-Object Diagnostics.ProcessStartInfo
@@ -431,6 +429,19 @@ Test-Case 'Real worker IPC handles lock handoff, startup, stop, stale heartbeat 
         Assert-True ($workerLog -match 'Policy: Controller heartbeat expired; GPU temperature: 71 C; telemetry available: True')
         Assert-True ($null -eq $snapshot.Installed)
         Assert-True (Test-Path -LiteralPath (Join-Path $workerRoot 'Runtime\backend-recovery.json'))
+        $beforeRejected=Read-PPJson (Join-Path $workerRoot 'Runtime\backend-recovery.json')
+        $expired=Join-Path $workerRoot 'Runtime\request-000-expired.json'
+        Write-PPJson $expired ([pscustomobject]@{Action='Retry';RequestedUtc=[DateTime]::UtcNow.AddHours(-1).ToString('o')})
+        $deadline=[DateTime]::UtcNow.AddSeconds(10)
+        $rejectedLogged=$false
+        do {
+            $rejectedLogged=(Get-Content (Join-Path $workerRoot 'Logs\PearlPilot.log') -Raw) -match 'Discarding invalid backend request: Backend request expired'
+            if (-not $rejectedLogged) {Start-Sleep -Milliseconds 100}
+        } while (-not $rejectedLogged -and -not $process.HasExited -and [DateTime]::UtcNow -lt $deadline)
+        Assert-False (Test-Path -LiteralPath $expired) 'Expired startup request was not consumed.'
+        $afterRejected=Read-PPJson (Join-Path $workerRoot 'Runtime\backend-recovery.json')
+        Assert-True ($beforeRejected.Failures -eq $afterRejected.Failures -and $beforeRejected.Error -eq $afterRejected.Error) 'An expired request damaged controller recovery.'
+        Assert-True $rejectedLogged 'Worker did not log the rejected request.'
         $malformed=Join-Path $workerRoot 'Runtime\request-000-invalid.json'
         '{broken' | Set-Content -LiteralPath $malformed
         Send-PPBackendRequest $workerRoot 'Retry'
@@ -440,6 +451,17 @@ Test-Case 'Real worker IPC handles lock handoff, startup, stop, stale heartbeat 
             if ($remaining.Count) {Start-Sleep -Milliseconds 100}
         } while ($remaining.Count -and [DateTime]::UtcNow -lt $deadline -and -not $process.HasExited)
         Assert-True ($remaining.Count -eq 0 -and -not $process.HasExited) 'Malformed request blocked worker supervision.'
+        # Exit directly from a requested run. The empty isolated root cannot launch a miner.
+        $intent.ShouldMine=$true; $intent.Status='Manual mining'
+        $intent.UpdatedUtc=[DateTime]::UtcNow.ToString('o'); $intent.GpuSampleUtc=$intent.UpdatedUtc
+        Write-PPJson $intentFile $intent
+        $deadline=[DateTime]::UtcNow.AddSeconds(10)
+        do {
+            $snapshot=Read-PPJson $statusFile
+            if ($snapshot.Desired) {break}
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        Assert-True ($snapshot.Desired -and $snapshot.State -eq 'NOT_CONFIGURED')
         foreach ($launch in @(1,2)) {
             $intent.ShouldMine=$false; $intent.Status='PearlPilot exited'; $intent.UpdatedUtc=[DateTime]::UtcNow.ToString('o')
             Write-PPJson $intentFile $intent
@@ -468,38 +490,96 @@ Test-Case 'Real worker IPC handles lock handoff, startup, stop, stale heartbeat 
     }
 }
 
-$originals=& $backendModule {
-    $saved=@{}
-    foreach ($name in @('Invoke-PPDocker','Invoke-PPCommand','Test-PPPoolConnection','Read-PPInstallation','Stop-PPControllerMiner','Start-PPDockerMiner','Get-PPDockerTelemetry','Set-PPActiveInstallation','Assert-PPInstallationImage')) { $saved[$name]=(Get-Command $name).ScriptBlock }
-    $saved
+# Bind each scenario to a fresh child scope in the backend module. Local
+# functions shadow the real Docker and driver calls only for this invocation.
+function Invoke-TestControllerCase {
+    param([scriptblock]$Body)
+    $target=Join-Path $backendOutput ([guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory((Join-Path $target 'Backend'))
+    & $backendModule {
+        param($TestData,$Scenario)
+        $fixture=[pscustomobject]@{
+            State=New-PPControllerState
+            Intent=[pscustomobject]@{ShouldMine=$true;Status='Manual mining';Configuration=[pscustomobject]@{Backend='Docker';Configured=$true;WildRigPath=''}}
+            Active=[pscustomobject]@{Image='sha256:test';MiningValidated=$true}
+            Previous=[pscustomobject]@{Image='sha256:good';MiningValidated=$true}
+            Running=$true; Starts=0; Stops=0; Leases=0; StartError=''; StopError=''
+            ValidationError=''; CheckedImage=$null; RolledBack=$null
+        }
+        function Read-PPInstallation {
+            param($DataRoot,$Slot='active')
+            if ($Slot -eq 'active') {$fixture.Active} elseif ($Slot -eq 'previous') {$fixture.Previous}
+        }
+        function Test-PPOtherMinerRunning {$false}
+        function Stop-PPLegacyMiner {}
+        function Start-PPMiningPower {'Disabled'}
+        function Restore-PPMiningPower {}
+        function Stop-PPDockerMiner {
+            $fixture.Stops++
+            if ($fixture.StopError) {throw $fixture.StopError}
+        }
+        function Start-PPDockerMiner {
+            $fixture.Starts++
+            if ($fixture.StartError) {throw $fixture.StartError}
+        }
+        function Invoke-PPDocker {
+            param($Arguments,$TimeoutSeconds)
+            if ($Arguments[0] -ne 'exec' -or $Arguments[-1] -ne '/tmp/pearlpilot.lease') {throw 'Unexpected Docker operation.'}
+            $fixture.Leases++
+        }
+        function Get-PPDockerTelemetry {
+            [pscustomobject]@{ContainerRunning=$fixture.Running;Hashrate=4e14;LastHashUtc=[DateTime]::UtcNow.ToString('o');
+                LastShareUtc=$null;PoolConnected=$true;Accepted=2}
+        }
+        function Assert-PPInstallationImage {
+            param($Identity,$Installation)
+            $fixture.CheckedImage=$Installation.Image
+            if ($fixture.ValidationError) {throw $fixture.ValidationError}
+        }
+        function Set-PPActiveInstallation {
+            param($DataRoot,$Installation,[switch]$Rollback)
+            if (-not $Rollback) {throw 'Expected a rollback.'}
+            $fixture.RolledBack=$Installation.Image
+        }
+        function Invoke-TestTick {
+            param([DateTime]$Clock=[DateTime]::UtcNow)
+            [void](Invoke-PPControllerTick $fixture.State $fixture.Intent $TestData $Clock)
+        }
+        & $Scenario
+        $fixture
+    } $target ($backendModule.NewBoundScriptBlock($Body))
 }
+
 try {
     Test-Case 'Docker command timeouts identify the unavailable engine and explain recovery' {
         $result=& $backendModule {
-            $commandBody=(Get-Command Invoke-PPCommand).ScriptBlock
-            try {
-                function script:Invoke-PPCommand {param($File,$Arguments,$TimeoutSeconds) throw "$File cancelled or timed out after $TimeoutSeconds seconds."}
-                $message=''
-                try {Invoke-PPDocker @('info')} catch {$message=$_.Exception.Message}
-                $state=New-PPControllerState
-                Set-PPRecovery $state $message
-                [pscustomobject]@{Message=$message;State=$state.State}
-            } finally {Set-Item Function:script:Invoke-PPCommand $commandBody}
+            function Get-Command {[pscustomobject]@{Source='fake-docker'}}
+            function Invoke-PPCommand {param($File,$Arguments,$TimeoutSeconds) throw "$File cancelled or timed out after $TimeoutSeconds seconds."}
+            $message=''
+            try {Invoke-PPDocker @('info')} catch {$message=$_.Exception.Message}
+            $state=New-PPControllerState
+            Set-PPRecovery $state $message
+            [pscustomobject]@{Message=$message;State=$state.State}
         }
         Assert-True ($result.State -eq 'DOCKER_UNAVAILABLE' -and $result.Message -match 'Restart Docker Desktop.*Retry mining controller')
     }
     Test-Case 'Offline validation cleans up its container even when Docker times out' {
         $result=& $backendModule {
-            $stopBody=(Get-Command Stop-PPDockerMiner).ScriptBlock
-            try {
-                $script:validationStops=0; $script:validationArgs=@()
-                function script:Stop-PPDockerMiner {param($Identity,[switch]$Remove) $script:validationStops++}
-                function script:Invoke-PPDocker {param($Arguments,$TimeoutSeconds,[switch]$AllowFailure) $script:validationArgs=$Arguments; throw 'validation timeout'}
-                $message=''
-                try {Invoke-PPImageValidation (Get-PPBackendIdentity $script:testData) 'sha256:test' '--help'} catch {$message=$_.Exception.Message}
-                [pscustomobject]@{Stops=$script:validationStops;Args=$script:validationArgs;Message=$message}
-            } finally {Set-Item Function:script:Stop-PPDockerMiner $stopBody}
-        }
+            param($Path)
+            $validation=[pscustomobject]@{Stops=0;Args=@();Message=''}
+            function Stop-PPDockerMiner {
+                param($Identity,[switch]$Remove)
+                if ($Remove) {$validation.Stops++}
+            }
+            function Invoke-PPDocker {
+                param($Arguments,$TimeoutSeconds,[switch]$AllowFailure)
+                $validation.Args=$Arguments
+                throw 'validation timeout'
+            }
+            try {Invoke-PPImageValidation (Get-PPBackendIdentity $Path) 'sha256:test' '--help'}
+            catch {$validation.Message=$_.Exception.Message}
+            $validation
+        } $backendOutput
         Assert-True ($result.Stops -eq 2 -and $result.Message -match 'timeout')
         Assert-True ($result.Args[$result.Args.IndexOf('--network')+1] -eq 'none')
         Assert-False ($result.Args -contains '--gpus')
@@ -507,45 +587,48 @@ try {
     }
     Test-Case 'Image validation rejects old policies, wrong owners and mutable tags' {
         $result=& $backendModule {
-            $identity=Get-PPBackendIdentity $script:testData
+            param($Path)
+            $identity=Get-PPBackendIdentity $Path
             $digest='a'*64
             $record=[pscustomobject]@{Version='0.51.8';Sha256=$digest;Image=('sha256:'+'a'*64)}
-            $script:mockImage=[pscustomobject]@{Id=$record.Image;Os='linux';Architecture='amd64';Config=[pscustomobject]@{
+            $mockImage=[pscustomobject]@{Id=$record.Image;Os='linux';Architecture='amd64';Config=[pscustomobject]@{
                 User='65532:65532';Entrypoint=@('/opt/pearlpilot/supervisor.sh');Volumes=$null;Labels=[pscustomobject]@{
                     'io.pearlpilot.app'='wildrig';'io.pearlpilot.owner'=$identity.Owner;'io.pearlpilot.version'='0.51.8';
                     'io.pearlpilot.sha256'=$digest;'io.pearlpilot.security-revision'='2'}}}
-            function script:Invoke-PPDocker {param($Arguments) [pscustomobject]@{Output=($script:mockImage | ConvertTo-Json -Depth 10)}}
+            function Invoke-PPDocker {param($Arguments) [pscustomobject]@{Output=($mockImage | ConvertTo-Json -Depth 10)}}
             Assert-PPInstallationImage $identity $record
             $failures=0
             foreach ($change in @('policy','owner','tag','volume')) {
-                $script:mockImage.Config.Labels.'io.pearlpilot.security-revision'='2'
-                $script:mockImage.Config.Labels.'io.pearlpilot.owner'=$identity.Owner
-                $record.Image=$script:mockImage.Id
-                $script:mockImage.Config.Volumes=$null
+                $mockImage.Config.Labels.'io.pearlpilot.security-revision'='2'
+                $mockImage.Config.Labels.'io.pearlpilot.owner'=$identity.Owner
+                $record.Image=$mockImage.Id
+                $mockImage.Config.Volumes=$null
                 switch ($change) {
-                    'policy' {$script:mockImage.Config.Labels.'io.pearlpilot.security-revision'='1'}
-                    'owner' {$script:mockImage.Config.Labels.'io.pearlpilot.owner'='someone-else'}
+                    'policy' {$mockImage.Config.Labels.'io.pearlpilot.security-revision'='1'}
+                    'owner' {$mockImage.Config.Labels.'io.pearlpilot.owner'='someone-else'}
                     'tag' {$record.Image='pearlpilot/wildrig:latest'}
-                    'volume' {$script:mockImage.Config.Volumes=[pscustomobject]@{'/host'=[pscustomobject]@{}}}
+                    'volume' {$mockImage.Config.Volumes=[pscustomobject]@{'/host'=[pscustomobject]@{}}}
                 }
                 try {Assert-PPInstallationImage $identity $record} catch {$failures++}
             }
             $failures
-        }
+        } $backendOutput
         Assert-True ($result -eq 4)
     }
     Test-Case 'Docker ownership prevents touching an unrelated container' {
         & $backendModule {
-            function script:Invoke-PPDocker { param($Arguments) if ($Arguments[1] -eq 'ls') { [pscustomobject]@{Output='abc'} } else { [pscustomobject]@{Output='[{"Config":{"Labels":{"io.pearlpilot.owner":"other","io.pearlpilot.app":"wildrig"}}}]'} } }
+            function Invoke-PPDocker { param($Arguments) if ($Arguments[1] -eq 'ls') { [pscustomobject]@{Output='abc'} } else { [pscustomobject]@{Output='[{"Config":{"Labels":{"io.pearlpilot.owner":"other","io.pearlpilot.app":"wildrig"}}}]'} } }
             try { Get-PPOwnedContainer ([pscustomobject]@{Name='test';Owner='mine'}); throw 'Unexpected ownership acceptance' }
             catch { if ($_.Exception.Message -notmatch 'belongs to another') {throw} }
         }
     }
     Test-Case 'GPU preflight reports actual CUDA initialization failure separately' {
         $result=& $backendModule {
-            function script:Invoke-PPCommand {param($File,$Arguments,$TimeoutSeconds) [pscustomobject]@{ExitCode=0;Output='NVIDIA GeForce RTX 5090, 621.01';Error=''} }
-            function script:Test-PPPoolConnection {param($PoolUrl) throw 'Test pool is offline.'}
-            function script:Invoke-PPDocker {
+            param($Path)
+            function Find-PPNvidiaSmi {'fake-nvidia-smi'}
+            function Invoke-PPCommand {param($File,$Arguments,$TimeoutSeconds) [pscustomobject]@{ExitCode=0;Output='NVIDIA GeForce RTX 5090, 621.01';Error=''} }
+            function Test-PPPoolConnection {param($PoolUrl) throw 'Test pool is offline.'}
+            function Invoke-PPDocker {
                 param($Arguments,$TimeoutSeconds)
                 $output=''
                 if ($Arguments[0] -eq 'version') {$output='{"Os":"linux","Arch":"amd64","ApiVersion":"1.55"}'}
@@ -557,10 +640,10 @@ try {
                 [pscustomobject]@{ExitCode=0;Output=$output;Error=''}
             }
             [pscustomobject]@{
-                Install = Test-PPDockerPrerequisites $script:testData 'sha256:test' -SkipPoolCheck
-                Diagnostics = Test-PPDockerPrerequisites $script:testData 'sha256:test'
+                Install = Test-PPDockerPrerequisites $Path 'sha256:test' -SkipPoolCheck
+                Diagnostics = Test-PPDockerPrerequisites $Path 'sha256:test'
             }
-        }
+        } $backendOutput
         Assert-False $result.Install.Ready
         Assert-False ($result.Install.Checks.Check -contains 'Pool TCP')
         Assert-True (@($result.Diagnostics.Checks | Where-Object { $_.Check -eq 'Pool TCP' -and -not $_.Ready }).Count -eq 1)
@@ -568,102 +651,96 @@ try {
         Assert-True ($failed.Count -eq 1 -and $failed[0].Detail -match 'CUDA initialization failed')
     }
     Test-Case 'Serialized start/stop and manual-stop reconciliation do not restart mining' {
-        $result=& $backendModule {
-            $script:fakeCalls=New-Object Collections.Generic.List[string]
-            $script:fakeInstall=[pscustomobject]@{Version='0.51.8';Image='sha256:test';MiningValidated=$true;Help='--algo pearlhash --gpu-list --pearlhash-kernel'}
-            function script:Read-PPInstallation {param($DataRoot,$Slot='active') if($Slot -eq 'active') {$script:fakeInstall} }
-            function script:Stop-PPControllerMiner {param($State,$DataRoot) $script:fakeCalls.Add('stop'); $State.StartedUtc=$null }
-            function script:Start-PPDockerMiner {param($Identity,$Configuration,$Installation) $script:fakeCalls.Add('start') }
-            function script:Invoke-PPDocker {param($Arguments,$TimeoutSeconds) [pscustomobject]@{Output='';Error='';ExitCode=0} }
-            function script:Get-PPDockerTelemetry {param($Identity,$Installation) [pscustomobject]@{ContainerRunning=$true;Hashrate=4e14;LastHashUtc=[DateTime]::UtcNow.ToString('o');LastShareUtc=$null;PoolConnected=$true;Accepted=2} }
-            $state=New-PPControllerState
-            $cfg=[pscustomobject]@{Backend='Docker';Configured=$true;WildRigPath=''}
-            $intent=[pscustomobject]@{ShouldMine=$true;Status='Manual mining';Configuration=$cfg}
-            [void](Invoke-PPControllerTick $state $intent $script:testData)
-            $miningState=$state.State
-            $intent.ShouldMine=$false; $intent.Status='Stopped manually'
-            [void](Invoke-PPControllerTick $state $intent $script:testData)
-            [void](Invoke-PPControllerTick $state $intent $script:testData)
-            [pscustomobject]@{State=$state.State;FirstState=$miningState;Calls=@($script:fakeCalls.ToArray())}
+        $result=Invoke-TestControllerCase {
+            Invoke-TestTick
+            if ($fixture.State.State -ne 'MINING') {throw 'Initial mining state was not reached.'}
+            $fixture.Intent.ShouldMine=$false
+            $fixture.Intent.Status='Stopped manually'
+            Invoke-TestTick
+            Invoke-TestTick
         }
-        Assert-True ($result.State -eq 'STOPPED')
-        Assert-True ($result.FirstState -eq 'MINING')
-        Assert-True (@($result.Calls | Where-Object {$_ -eq 'start'}).Count -eq 1)
+        Assert-True ($result.State.State -eq 'STOPPED')
+        Assert-True ($result.Starts -eq 1 -and $result.Leases -eq 1 -and $result.Stops -ge 2)
     }
     Test-Case 'Legacy Auto never falls back when a Docker image is missing' {
-        $result=& $backendModule {
-            $readBody=(Get-Command Read-PPInstallation).ScriptBlock
-            try {
-                function script:Read-PPInstallation {param($DataRoot,$Slot='active') $null}
-                $state=New-PPControllerState
-                $intent=[pscustomobject]@{ShouldMine=$true;Status='Mining';Configuration=[pscustomobject]@{Backend='Auto';Configured=$true;WildRigPath='unused.exe'}}
-                [void](Invoke-PPControllerTick $state $intent $script:testData)
-                $state
-            } finally {Set-Item Function:script:Read-PPInstallation $readBody}
+        $result=Invoke-TestControllerCase {
+            $fixture.Active=$null
+            $fixture.Intent.Configuration.Backend='Auto'
+            $fixture.Intent.Configuration.WildRigPath='unused.exe'
+            Invoke-TestTick
         }
-        Assert-True ($result.Backend -eq 'Docker' -and $result.State -eq 'NOT_CONFIGURED')
+        Assert-True ($result.State.Backend -eq 'Docker' -and $result.State.State -eq 'NOT_CONFIGURED' -and $result.Starts -eq 0)
     }
     Test-Case 'Worker rejects explicit Native intent without launching a host miner' {
-        $result=& $backendModule {
-            $state=New-PPControllerState
-            $intent=[pscustomobject]@{ShouldMine=$true;Status='Mining';Configuration=[pscustomobject]@{Backend='Native';Configured=$true;WildRigPath='unused.exe'}}
-            [void](Invoke-PPControllerTick $state $intent $script:testData)
-            $state
+        $result=Invoke-TestControllerCase {
+            $fixture.Intent.Configuration.Backend='Native'
+            $fixture.Intent.Configuration.WildRigPath='unused.exe'
+            Invoke-TestTick
         }
-        Assert-True ($result.LastError -match 'native execution is disabled' -and $result.Failures -eq 1)
+        Assert-True ($result.State.LastError -match 'native execution is disabled' -and $result.State.Failures -eq 1 -and $result.Starts -eq 0)
     }
     Test-Case 'A crashed update rolls back to the last mining-validated image' {
-        $result=& $backendModule {
-            $script:fakeInstall.MiningValidated=$false
-            function script:Get-PPDockerTelemetry {param($Identity,$Installation) [pscustomobject]@{ContainerRunning=$false} }
-            function script:Read-PPInstallation {param($DataRoot,$Slot='active') if ($Slot -eq 'previous') {[pscustomobject]@{Image='sha256:good';MiningValidated=$true}} else {$script:fakeInstall} }
-            function script:Set-PPActiveInstallation {param($DataRoot,$Installation,[switch]$Rollback) $script:rolledBack=$Installation.Image }
-            function script:Assert-PPInstallationImage {param($Identity,$Installation)}
-            $state=New-PPControllerState
-            $intent=[pscustomobject]@{ShouldMine=$true;Status='Mining';Configuration=[pscustomobject]@{Backend='Docker';Configured=$true;WildRigPath=''}}
-            [void](Invoke-PPControllerTick $state $intent $script:testData)
-            [pscustomobject]@{Image=$script:rolledBack;State=$state.State;Failures=$state.Failures}
+        $result=Invoke-TestControllerCase {
+            $fixture.Active.MiningValidated=$false
+            $fixture.Running=$false
+            Invoke-TestTick
         }
-        Assert-True ($result.Image -eq 'sha256:good' -and $result.Failures -eq 1)
+        Assert-True ($result.Starts -eq 1 -and $result.CheckedImage -eq 'sha256:good' -and $result.RolledBack -eq 'sha256:good')
+        Assert-True ($result.State.Failures -eq 1 -and $result.State.LastError -match 'exited unexpectedly.*Rolled back')
     }
     Test-Case 'Automatic rollback rejects a previous image that fails validation' {
-        $result=& $backendModule {
-            $script:rolledBack=$null
-            function script:Assert-PPInstallationImage {param($Identity,$Installation) throw 'Previous image is not approved'}
-            $state=New-PPControllerState
-            $intent=[pscustomobject]@{ShouldMine=$true;Status='Mining';Configuration=[pscustomobject]@{Backend='Docker';Configured=$true}}
-            [void](Invoke-PPControllerTick $state $intent $script:testData)
-            [pscustomobject]@{Image=$script:rolledBack;Error=$state.LastError}
+        $result=Invoke-TestControllerCase {
+            $fixture.Active.MiningValidated=$false
+            $fixture.Running=$false
+            $fixture.ValidationError='Previous image is not approved'
+            Invoke-TestTick
         }
-        Assert-True ($null -eq $result.Image -and $result.Error -match 'Rollback unavailable.*not approved')
+        Assert-True ($result.Starts -eq 1 -and $result.CheckedImage -eq 'sha256:good' -and $null -eq $result.RolledBack)
+        Assert-True ($result.State.Failures -eq 1 -and $result.State.LastError -match 'exited unexpectedly.*Rollback unavailable.*not approved')
     }
     Test-Case 'Daemon failure is recoverable and does not start a second miner' {
-        $result=& $backendModule {
-            function script:Read-PPInstallation {param($DataRoot,$Slot='active') if($Slot -eq 'active') {$script:fakeInstall} }
-            function script:Start-PPDockerMiner {param($Identity,$Configuration,$Installation) throw 'DOCKER_UNAVAILABLE: daemon offline' }
-            $state=New-PPControllerState
-            $intent=[pscustomobject]@{ShouldMine=$true;Status='Mining';Configuration=[pscustomobject]@{Backend='Docker';Configured=$true;WildRigPath=''}}
-            [void](Invoke-PPControllerTick $state $intent $script:testData)
-            [void](Invoke-PPControllerTick $state $intent $script:testData)
-            $state
+        $result=Invoke-TestControllerCase {
+            $fixture.Active.MiningValidated=$false
+            $fixture.StartError='DOCKER_UNAVAILABLE: daemon offline'
+            Invoke-TestTick
+            Invoke-TestTick
         }
-        Assert-True ($result.State -eq 'DOCKER_UNAVAILABLE' -and $result.Failures -eq 1)
+        Assert-True ($result.State.State -eq 'DOCKER_UNAVAILABLE' -and $result.State.Failures -eq 1)
+        Assert-True ($result.Starts -eq 1 -and $result.Leases -eq 0 -and $null -eq $result.RolledBack)
+    }
+    Test-Case 'Docker startup outlasts the crash budget and recovers without a manual retry' {
+        $result=Invoke-TestControllerCase {
+            $fixture.StopError='DOCKER_UNAVAILABLE: engine starting'
+            # Include persisted failure counts produced before this fix.
+            $fixture.State.Failures=30
+            $fixture.State.LastError='Docker failed: cannot connect to docker daemon'
+            $clock=[DateTime]::UtcNow.AddHours(-2)
+            for ($attempt=0; $attempt -lt 8; $attempt++) {
+                Invoke-TestTick $clock
+                if ($fixture.State.State -ne 'DOCKER_UNAVAILABLE') {throw 'Docker startup exhausted retries.'}
+                if (($fixture.State.NextAttemptUtc-$clock).TotalSeconds -gt 303) {throw 'Unbounded startup backoff.'}
+                $previousStops=$fixture.Stops
+                Invoke-TestTick $clock.AddSeconds(1)
+                if ($fixture.Stops -ne $previousStops) {throw 'Startup ignored backoff.'}
+                $clock=$fixture.State.NextAttemptUtc.AddSeconds(1)
+            }
+            $fixture.StopError=''
+            Invoke-TestTick
+        }
+        Assert-True ($result.State.State -eq 'MINING' -and $result.State.Failures -eq 0 -and $result.Starts -eq 1 -and $result.State.Reconciled)
+        Assert-True ($result.Stops -eq 9 -and $result.Leases -eq 1)
     }
     Test-Case 'Reboot reconciliation respects backoff while Docker is starting' {
-        $result=& $backendModule {
-            $script:stopAttempts=0
-            function script:Stop-PPControllerMiner {param($State,$DataRoot) $script:stopAttempts++; throw 'DOCKER_UNAVAILABLE: startup' }
-            $state=New-PPControllerState
-            $intent=[pscustomobject]@{ShouldMine=$true;Status='Automatic policy';Configuration=[pscustomobject]@{Backend='Docker';Configured=$true;WildRigPath=''}}
-            $now=[DateTime]::UtcNow
-            try {[void](Invoke-PPControllerTick $state $intent $script:testData $now)} catch {Set-PPRecovery $state $_.Exception.Message $now}
-            [void](Invoke-PPControllerTick $state $intent $script:testData $now.AddSeconds(1))
-            [pscustomobject]@{Attempts=$script:stopAttempts;Failures=$state.Failures}
+        $result=Invoke-TestControllerCase {
+            $fixture.StopError='DOCKER_UNAVAILABLE: startup'
+            $fixture.Intent.Status='Automatic policy'
+            $clock=[DateTime]::UtcNow
+            Invoke-TestTick $clock
+            Invoke-TestTick $clock.AddSeconds(1)
         }
-        Assert-True ($result.Attempts -eq 1 -and $result.Failures -eq 1)
+        Assert-True ($result.Stops -eq 1 -and $result.State.Failures -eq 1 -and $result.Starts -eq 0)
     }
 } finally {
-    & $backendModule {param($Saved) foreach ($name in $Saved.Keys) {Set-Item -Path "Function:script:$name" -Value $Saved[$name]} } $originals
     # This test-only directory is resolved and constrained before recursive cleanup.
     $absolute=[IO.Path]::GetFullPath($backendOutput)
     if ($absolute.StartsWith([IO.Path]::GetFullPath((Join-Path $testRoot '.test-output'))+[IO.Path]::DirectorySeparatorChar)) { Remove-Item -LiteralPath $absolute -Recurse -Force }

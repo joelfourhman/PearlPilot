@@ -3,8 +3,9 @@
         [ValidateRange(30,180)][int]$Seconds=60, [scriptblock]$Cancelled={ $false }, [scriptblock]$Progress={param($Sample)},
         [object[]]$Profiles=@(), [ValidateRange(0,120)][int]$WarmupSeconds=0, [bool]$SaveResults=$true,
         [scriptblock]$ProfileCompleted={param($Result)}, [scriptblock]$Clock={ [DateTime]::UtcNow },
-        [scriptblock]$Wait={param($Seconds) Start-Sleep -Seconds $Seconds})
+        [scriptblock]$Wait={param($Seconds) Start-Sleep -Seconds $Seconds}, $ThermalState)
     if (-not $Authorized) {throw 'Benchmark requires explicit user authorization.'}
+    if (-not $ThermalState) {$ThermalState=New-PPThermalState}
     if (Test-PPOtherMinerRunning (Get-PPOption $Configuration 'WildRigPath' '') $null) {throw 'Stop native WildRig before benchmarking.'}
     $identity=Get-PPBackendIdentity $DataRoot
     if (-not $Profiles.Count) {
@@ -20,17 +21,21 @@
             if ($profile.PSObject.Properties['Watts']) {$cfg | Add-Member NoteProperty MiningPowerLimitWatts $profile.Watts -Force}
             [void](Get-PPMiningArgv $cfg $Installation.Help)
             # Check safety before applying power or launching the miner, then on every poll.
-            $gpu=Get-PPBenchmarkGpu $cfg $Cancelled (& $Clock)
+            [void](Get-PPBenchmarkGpu $cfg $Cancelled -ThermalState $ThermalState -Clock $Clock)
             [void](Start-PPMiningPower $DataRoot $cfg)
-            $gpu=Get-PPBenchmarkGpu $cfg $Cancelled (& $Clock)
-            [void](Start-PPDockerMiner $identity $cfg $Installation)
+            [void](Get-PPBenchmarkGpu $cfg $Cancelled -ThermalState $ThermalState -Clock $Clock)
+            [void](Start-PPDockerMiner $identity $cfg $Installation -CanStart {
+                [void](Get-PPBenchmarkGpu $cfg $Cancelled -ThermalState $ThermalState -Clock $Clock)
+                $true
+            })
             $samples=@();$last=$null;$first=$null;$errors=@();$polls=0
             $started=& $Clock;$end=$started.AddSeconds($WarmupSeconds+$Seconds)
             while ((& $Clock) -lt $end) {
-                $now=& $Clock
-                $gpu=Get-PPBenchmarkGpu $cfg $Cancelled $now
+                if (& $Cancelled) {throw 'Benchmark cancelled; mining stopped.'}
                 $metrics=Get-PPDockerTelemetry $identity $Installation
                 if (-not $metrics -or -not $metrics.ContainerRunning) {throw 'Benchmark miner exited.'}
+                # A slow Docker/API call can outlive the panel or its heartbeat.
+                $gpu=Get-PPBenchmarkGpu $cfg $Cancelled -ThermalState $ThermalState -Clock $Clock
                 [void](Invoke-PPDocker @('exec',$identity.Name,'touch','/tmp/pearlpilot.lease') -TimeoutSeconds 5)
                 $now=& $Clock
                 $last=$metrics;$elapsed=($now-$started).TotalSeconds
@@ -84,10 +89,16 @@
 }
 
 function Get-PPBenchmarkGpu {
-    param($Configuration,[scriptblock]$Cancelled,[DateTime]$NowUtc=[DateTime]::UtcNow)
+    param($Configuration,[scriptblock]$Cancelled,[DateTime]$NowUtc=[DateTime]::UtcNow,
+        $ThermalState=(New-PPThermalState),[scriptblock]$Clock)
     if (& $Cancelled) {throw 'Benchmark cancelled; mining stopped.'}
     if (Test-PPGamingProcess $Configuration.GamingProcesses) {throw 'Configured gaming application detected; benchmark stopped.'}
     $gpu=Get-PPGpuTemperature $Configuration.GpuList
-    if (-not $gpu.Available -or -not (Get-PPTelemetryFreshness $gpu $NowUtc).Fresh -or $gpu.TemperatureC -ge $Configuration.TemperatureLimitC) {throw 'Thermal safety stopped the benchmark.'}
+    if ($Clock) {$NowUtc=& $Clock}
+    if (-not $gpu.Available -or (Get-PPOption $gpu 'GpuList' $Configuration.GpuList) -cne $Configuration.GpuList -or
+        -not (Test-PPMiningTemperature $ThermalState $gpu.TemperatureC $Configuration.TemperatureLimitC $gpu.UpdatedUtc $NowUtc)) {
+        throw 'Thermal safety stopped the benchmark.'
+    }
+    if (& $Cancelled) {throw 'Benchmark cancelled; mining stopped.'}
     $gpu
 }

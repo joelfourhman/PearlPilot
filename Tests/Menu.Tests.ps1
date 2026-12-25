@@ -22,6 +22,46 @@ function Get-TestMenuControls {
     }
 }
 
+Test-Case 'An exited controller offers a retry and retry launches its replacement before queuing work' {
+    $status=Get-PPTrayStatus $null 'Controller exited' $null $true
+    Assert-True ($status.CanRetry -and $status.Detail -match 'Retry mining controller')
+    $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'PearlPilot.ps1'),[ref]$null,[ref]$null)
+    $handler=$ast.Find({param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Expression -is [Management.Automation.Language.VariableExpressionAst] -and
+            $node.Expression.VariablePath.UserPath -eq 'retryItem' -and $node.Member.Value -eq 'Add_Click'
+    },$true).Arguments[0].ScriptBlock.GetScriptBlock()
+    $calls=New-Object Collections.Generic.List[string]
+    . (Join-Path $root 'Core\TrayActions.ps1')
+    $appRoot=$root
+    $RestartParentId=123
+    $manualMining=$true
+    $failLaunch=$true
+    function Publish-PPIntent {}
+    function Start-PPWorkerProcess {
+        param($StartInfo)
+        $calls.Add('start')
+        if ($failLaunch) {throw 'Simulated launch failure'}
+        [pscustomobject]@{HasExited=$false}
+    }
+    function Show-PPTrayError {param($Action,$Exception) $calls.Add('failed')}
+    function Send-PPBackendRequest {param($DataRoot,$Action) $calls.Add($Action)}
+    function Write-PPLog {param($Message)}
+    $dataRoot='unused'
+    $script:backendWorker=[pscustomobject]@{HasExited=$true}
+    $script:backendWorker | Add-Member ScriptMethod Dispose {$calls.Add('dispose')}
+    try {
+        & $handler
+        Assert-True (($calls -join ',') -eq 'start,failed' -and $script:backendWorker.HasExited) 'Keep a valid exited handle on launch failure.'
+        $calls.Clear(); $failLaunch=$false
+        & $handler
+        Assert-True (($calls -join ',') -eq 'start,dispose,Retry' -and -not $script:backendWorker.HasExited)
+        $calls.Clear()
+        & $handler
+        Assert-True (($calls -join ',') -eq 'Retry') 'A live worker must not be duplicated.'
+    } finally {Remove-Variable backendWorker,backendStatus -Scope Script}
+}
+
 Test-Case 'PearlPilot does not send Windows notification balloons or toasts' {
     $paths=@((Join-Path $root 'PearlPilot.ps1'))+@(Get-ChildItem (Join-Path $root 'Core') -File | Where-Object { $_.Extension -in @('.ps1','.psm1') } | ForEach-Object { $_.FullName })
     foreach ($path in $paths) {

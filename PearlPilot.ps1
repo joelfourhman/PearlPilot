@@ -54,7 +54,6 @@ $script:backendStatus = $null
 $script:lastIntentUtc = [DateTime]::MinValue
 $script:lastLoopUtc = [DateTime]::UtcNow
 $script:userStopped = [bool]$configuration.UserStopped
-if ($MineNow) { $script:userStopped=$false; $configuration.UserStopped=$false; Save-PPConfiguration $configuration }
 $intentPath = Join-Path $dataRoot 'Runtime\backend-intent.json'
 $backendStatusPath = Join-Path $dataRoot 'Runtime\backend-status.json'
 
@@ -73,6 +72,8 @@ if ($Setup -or -not [bool]$configuration.Configured) {
         exit 0
     }
 }
+
+Complete-PPTrayStartup
 
 $notify = New-Object Windows.Forms.NotifyIcon
 $appIcon = New-Object Drawing.Icon($iconPath)
@@ -113,6 +114,9 @@ $retryItem = Add-PPTrayAction $menu 'Retry mining controller'
 $retryItem.Available = $false
 $retryItem.Add_Click({
     try {
+        if (-not $script:backendWorker -or $script:backendWorker.HasExited) {
+            Start-PPBackendWorker
+        }
         Send-PPBackendRequest $dataRoot 'Retry'
         Write-PPLog 'Mining controller retry requested.'
     } catch { Show-PPTrayError -Action 'Retrying mining controller' -Exception $_.Exception }
@@ -208,6 +212,12 @@ try {
         $previousRestarts = $thermalState.Restarts
         Update-PPThermalState $thermalState $temperatureC $telemetryAvailable ([int]$configuration.TemperatureLimitC) `
             $script:backendStatus $script:miningRequested -CancelRecovery:$script:userStopped -NowUtc $now
+        $workerCooling=(Get-PPOption $script:backendStatus 'Cooling' $false) -and
+            (Test-PPFreshTimestamp (Get-PPOption $script:backendStatus 'UpdatedUtc') -NowUtc $now)
+        if ($workerCooling) {
+            $thermalState.Safe=$false
+            if ($telemetryAvailable) {$thermalState.Warning='Cooling'}
+        }
         $script:thermalSafe = $thermalState.Safe
         if ($thermalState.Cutoffs -gt $previousCutoffs) {
             Write-PPLog ('Mining stopped by heat protection. This run: {0} heat stops, {1} heat restarts.' -f $thermalState.Cutoffs,$thermalState.Restarts)
@@ -242,9 +252,9 @@ try {
         if ($menuPause) { $decision=[pscustomobject]@{ ShouldMine=$false; Status=$menuPause } }
         $maintenanceOpen=$menuTab -eq 'History' -and $script:menuWindow.Activity.Section -eq 'Tools'
         if ($maintenanceOpen) { $decision=[pscustomobject]@{ ShouldMine=$false; Status='Backend panel open' } }
-        $workerExited=$script:backendWorker.HasExited
+        $workerExited=(-not $script:backendWorker -or $script:backendWorker.HasExited)
         if ($workerExited) {
-            $decision=[pscustomobject]@{ ShouldMine=$false; Status='ERROR: Mining controller exited; restart PearlPilot' }
+            $decision=[pscustomobject]@{ ShouldMine=$false; Status='ERROR: Mining controller exited; choose Retry mining controller' }
         }
         $script:miningRequested=$decision.ShouldMine
         if (($now-$script:lastIntentUtc).TotalSeconds -ge 1 -or $menuTab -ne $lastMenuTab) {

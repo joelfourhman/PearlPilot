@@ -46,13 +46,8 @@ try {
     if ($failed.Count) {throw (($failed | ForEach-Object {$_.Check+': '+$_.Detail}) -join "`n")}
     Write-Host "[2/4] Resolving $Version, verifying the official Linux download and building the image. The first build can take several minutes..."
     $candidate=Install-PPDockerWildRig $DataRoot $Version
-    Assert-PPInstallationImage $identity $candidate
     Write-Host '[3/4] Validating storage and real GPU/CUDA access without mining...'
-    $diagnostics=Test-PPDockerPrerequisites $DataRoot $candidate.Image -SkipPoolCheck
-    if (-not $diagnostics.Ready) {throw (($diagnostics.Checks | Where-Object {-not $_.Ready} | ForEach-Object {$_.Check+': '+$_.Detail}) -join "`n")}
-    $candidate.GpuValidated=$true
-    Write-PPJson (Join-Path $DataRoot 'Backend\candidate.json') $candidate
-    Set-PPActiveInstallation $DataRoot $candidate
+    [void](Complete-PPInstallation $DataRoot $candidate)
     Save-PPConfiguration $configuration -DataRoot $DataRoot
     Write-Host ('[4/4] Installed Linux WildRig '+$candidate.Version+' as '+$candidate.Image)
     Write-Host ('Data and build log: '+$DataRoot)

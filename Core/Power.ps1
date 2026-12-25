@@ -194,7 +194,7 @@ function Get-PPPowerTuneRecommendation {
 }
 function Invoke-PPPowerTune {
     param([string]$DataRoot,$Configuration,$Installation,[switch]$Authorized,[scriptblock]$Cancelled={$false},[scriptblock]$Progress={param($Sample)},
-        [scriptblock]$Clock={[DateTime]::UtcNow},[scriptblock]$Wait={param($Seconds) Start-Sleep -Seconds $Seconds})
+        [scriptblock]$Clock={[DateTime]::UtcNow},[scriptblock]$Wait={param($Seconds) Start-Sleep -Seconds $Seconds},$ThermalState)
     if (-not $Authorized) {throw 'Power tuning requires explicit user authorization.'}
     Restore-PPMiningPower $DataRoot
     $plan=Get-PPPowerTunePlan $Configuration
@@ -206,7 +206,7 @@ function Invoke-PPPowerTune {
     Write-PPJson $path $report
     Write-PPPowerEvent $DataRoot ('Power tuning started: '+($plan.Watts -join ', ')+' W. Balanced target: at least 95% of fastest stable hashrate.')
     try {
-        [void](Invoke-PPBenchmark $DataRoot $Configuration $Installation -Authorized -Profiles $profiles -WarmupSeconds 30 -Seconds 60 -SaveResults $false -Cancelled $Cancelled -Progress $Progress -Clock $Clock -Wait $Wait -ProfileCompleted {
+        [void](Invoke-PPBenchmark $DataRoot $Configuration $Installation -Authorized -ThermalState $ThermalState -Profiles $profiles -WarmupSeconds 30 -Seconds 60 -SaveResults $false -Cancelled $Cancelled -Progress $Progress -Clock $Clock -Wait $Wait -ProfileCompleted {
             param($Result)
             $report.Results += $Result
             Write-PPJson $path $report

@@ -113,6 +113,35 @@ function Add-PPTrayAction {
     $item
 }
 
+function Get-PPRecoveryDetail {
+    param($Snapshot, [DateTime]$NowUtc=[DateTime]::UtcNow)
+    $state=Get-PPOption $Snapshot 'State'
+    if ($state -notin @('RECOVERING','ERROR','DOCKER_UNAVAILABLE','GPU_UNAVAILABLE')) {return ''}
+    $message=Get-PPOption $Snapshot 'Error' ''
+    if (Test-PPPowerPermissionRequired $message) {return 'Power limit needs administrator access'}
+    $reason=if ($state -eq 'DOCKER_UNAVAILABLE') {'Docker offline'}
+        elseif ($state -eq 'GPU_UNAVAILABLE') {'GPU offline'}
+        elseif ($message -match 'No such image') {'Image missing'}
+        elseif ($message -match 'restoration failed') {'Power restore failed'}
+        elseif ($message -match 'power') {'Power limit failed'}
+        elseif ($message -match 'pool connectivity') {'Pool or work stalled'}
+        elseif ($message -match 'exited unexpectedly') {'Miner exited'}
+        elseif ($message -match 'already running') {'Miner already active'}
+        else {'Controller error'}
+    $failures=[int](Get-PPOption $Snapshot 'Failures' 0)
+    if ($state -eq 'ERROR' -or ($failures -ge 6 -and $state -ne 'DOCKER_UNAVAILABLE')) {
+        return "$reason · retry manually"
+    }
+    $next=[DateTime]::MinValue
+    if ($failures -gt 0 -and [DateTime]::TryParse((Get-PPOption $Snapshot 'NextAttemptUtc' ''),[ref]$next)) {
+        $seconds=[Math]::Ceiling(($next.ToUniversalTime()-$NowUtc).TotalSeconds)
+        if ($seconds -gt 0) {return "$reason · retry in ${seconds}s"}
+        return "$reason · retrying"
+    }
+    if ($state -eq 'RECOVERING' -and -not $message) {return 'Waiting for pool or hashrate'}
+    $reason
+}
+
 function Get-PPTrayStatus {
     param($Snapshot, [string]$Policy, $Temperature, [bool]$WorkerExited)
     $state = Get-PPOption $Snapshot 'State'
@@ -140,14 +169,16 @@ function Get-PPTrayStatus {
         'Gaming / configured GPU application active' { 'GPU application active' }
         default { $Policy }
     }
+    $recovery=Get-PPRecoveryDetail $Snapshot
+    if ($recovery) {$hint=$recovery}
     if (Test-PPPowerPermissionRequired (Get-PPOption $Snapshot 'Error' '')) {$title='GPU power needs permission';$hint='Tray: Restart as administrator'}
-    if ($WorkerExited) { $hint = 'Restart PearlPilot' }
+    if ($WorkerExited) { $hint = 'Tray: Retry mining controller' }
     $rate = Get-PPOption (Get-PPOption $Snapshot 'Telemetry') 'Hashrate'
     if ($state -eq 'MINING' -and $null -ne $rate) { $hint = '{0:N1} TH/s' -f ($rate / 1e12) }
     $parts = @($hint)
-    if ($null -ne $Temperature) { $parts += '{0:N0} °C' -f $Temperature }
+    if ($null -ne $Temperature -and -not $recovery) { $parts += '{0:N0} °C' -f $Temperature }
     $issue = $WorkerExited -or $state -in @('RECOVERING','ERROR','DOCKER_UNAVAILABLE','GPU_UNAVAILABLE','NOT_CONFIGURED') -or
         [bool](Get-PPOption $Snapshot 'Error')
     [pscustomobject]@{ Title=$title; Detail=($parts -join '  ·  '); Mining=($state -eq 'MINING'); HasIssue=$issue;
-        CanRetry=($state -in @('RECOVERING','ERROR','DOCKER_UNAVAILABLE','GPU_UNAVAILABLE')) }
+        CanRetry=($WorkerExited -or $state -in @('RECOVERING','ERROR','DOCKER_UNAVAILABLE','GPU_UNAVAILABLE')) }
 }

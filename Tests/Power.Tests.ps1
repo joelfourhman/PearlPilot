@@ -29,9 +29,14 @@ $powerRoot=Initialize-PPDataRoot (Join-Path $testRoot ('.test-output\power-'+[gu
     function script:Stop-PPDockerMiner {param($Identity) if ($script:stopFailure) {throw 'DOCKER_UNAVAILABLE'} }
     function script:Test-PPOtherMinerRunning {param($ExecutablePath,$OwnedProcessId) $false}
     function script:Start-PPDockerMiner {param($Identity,$Configuration,$Installation) $script:startCount++}
-    function script:Invoke-PPDocker {param($Arguments,$TimeoutSeconds) [pscustomobject]@{ExitCode=0;Output='';Error=''} }
+    function script:Invoke-PPDocker {
+        param($Arguments,$TimeoutSeconds)
+        if ($Arguments[0] -eq 'exec') {$script:renewCount++}
+        [pscustomobject]@{ExitCode=0;Output='';Error=''}
+    }
     function script:Get-PPDockerTelemetry {param($Identity,$Installation) [pscustomobject]@{ContainerRunning=$script:minerRunning;Hashrate=400e12;LastHashUtc=[DateTime]::UtcNow;LastShareUtc=$null;Accepted=2;PoolConnected=$true} }
     function script:Reset-PPPowerTest {
+        $script:renewCount=0
         $script:devices=@{};$script:sets.Clear();$script:deny='';$script:failAfterWrite='';$script:minerRunning=$true;$script:startCount=0;$script:stopFailure=$false
         foreach ($i in @(0,1)) {
             $uuid='GPU-00000000-0000-0000-0000-00000000000'+$i
@@ -176,6 +181,27 @@ try {
         }
         Assert-True ($r.Original -eq 575 -and $r.Error -match 'exited unexpectedly')
     }
+    Test-Case 'A surviving miner never gets a lease after a failed stop until cleanup and power setup succeed' {
+        $r=& $powerModule {
+            $cfg=Reset-PPPowerTest;$state=New-PPControllerState
+            $intent=[pscustomobject]@{ShouldMine=$true;Status='Locked';Configuration=$cfg}
+            $now=[DateTime]::UtcNow
+            [void](Invoke-PPControllerTick $state $intent $script:powerTestRoot $now)
+            $intent.ShouldMine=$false;$script:stopFailure=$true
+            [void](Invoke-PPControllerTick $state $intent $script:powerTestRoot $now.AddSeconds(1))
+            $invalidated=$state.StopPending -and -not $state.StartedUtc -and -not $state.LastTelemetry -and $script:devices['0'].CurrentWatts -eq 575
+            $intent.ShouldMine=$true
+            [void](Invoke-PPControllerTick $state $intent $script:powerTestRoot $state.NextAttemptUtc)
+            $held=$state.StopPending -and $script:renewCount -eq 1 -and $script:startCount -eq 1 -and $script:devices['0'].CurrentWatts -eq 575
+            $script:stopFailure=$false
+            [void](Invoke-PPControllerTick $state $intent $script:powerTestRoot $state.NextAttemptUtc)
+            $restarted=$state.State -eq 'MINING' -and -not $state.StopPending -and $script:devices['0'].CurrentWatts -eq 450 -and
+                $script:renewCount -eq 2 -and $script:startCount -eq 2
+            Stop-PPControllerMiner $state $script:powerTestRoot
+            [pscustomobject]@{Invalidated=$invalidated;Held=$held;Restarted=$restarted}
+        }
+        Assert-True ($r.Invalidated -and $r.Held -and $r.Restarted)
+    }
     Test-Case 'A cold controller restores a crash journal even when the saved opt-in setting is off' {
         $r=& $powerModule {
             $cfg=Reset-PPPowerTest;[void](Start-PPMiningPower $script:powerTestRoot $cfg)
@@ -191,10 +217,11 @@ try {
         $r=& $powerModule {
             $cfg=Reset-PPPowerTest;$state=New-PPControllerState
             $intent=[pscustomobject]@{ShouldMine=$true;Status='Locked';Configuration=$cfg}
-            [void](Invoke-PPControllerTick $state $intent $script:powerTestRoot -CanStart {$false})
-            [pscustomobject]@{Original=$script:devices['0'].CurrentWatts;Starts=$script:startCount;Error=$state.LastError}
+            [void](Invoke-PPControllerTick $state $intent $script:powerTestRoot -CanStart {$script:sets.Count -eq 0})
+            [pscustomobject]@{Original=$script:devices['0'].CurrentWatts;Starts=$script:startCount;Writes=$script:sets.Count;
+                Error=$state.LastError;Failures=$state.Failures;State=$state.State}
         }
-        Assert-True ($r.Original -eq 575 -and $r.Starts -eq 0 -and $r.Error -match 'start cancelled')
+        Assert-True ($r.Original -eq 575 -and $r.Writes -eq 4 -and $r.Starts -eq 0 -and -not $r.Error -and $r.Failures -eq 0 -and $r.State -eq 'PAUSED')
     }
     Test-Case 'Mining wattage changes stop, restore, recapture and apply the new limit' {
         $r=& $powerModule {
